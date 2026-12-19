@@ -959,6 +959,41 @@ body {
   font-weight: 600;
 }
 
+.mcp-oauth-grid {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.mcp-oauth-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  background: #0f172a;
+  border: 1px solid #1e293b;
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.mcp-oauth-url {
+  display: block;
+  font-size: 12px;
+  color: #7dd3fc;
+  word-break: break-all;
+  margin-top: 2px;
+}
+
+.mcp-oauth-summary {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #1e293b;
+}
+
+.mcp-grants-table code {
+  font-size: 11px;
+}
+
 button:disabled {
   opacity: 0.5;
   cursor: not-allowed;

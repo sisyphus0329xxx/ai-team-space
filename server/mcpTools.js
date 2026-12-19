@@ -509,6 +509,9 @@ export function executeMcpTool(name, rawArgs, context) {
 
   const args = normalizeArgs(rawArgs);
   const { auth, principal } = context;
+  if (typeof auth.assertToolScope === 'function') {
+    auth.assertToolScope(principal, name);
+  }
   auth.recordToolCall(principal.memberId, name);
 
   switch (name) {

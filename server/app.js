@@ -11,6 +11,7 @@ import {
 } from '../shared/replayEngine.js';
 import { TeamSpaceStore } from './store.js';
 import { McpAuthManager } from './mcpAuth.js';
+import { McpOAuthManager, renderAuthorizePage } from './mcpOAuth.js';
 import { MCP_TOOLS } from './mcpTools.js';
 import {
   LATEST_PROTOCOL_VERSION,
@@ -48,6 +49,52 @@ export async function readJsonBody(req) {
   return JSON.parse(raw);
 }
 
+async function readFormOrJsonBody(req) {
+  const chunks = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  const raw = Buffer.concat(chunks).toString('utf-8').trim();
+  if (!raw) return {};
+  const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+  if (contentType.includes('application/x-www-form-urlencoded')) {
+    return Object.fromEntries(new URLSearchParams(raw).entries());
+  }
+  if (contentType.includes('application/json') || raw.startsWith('{')) {
+    return JSON.parse(raw);
+  }
+  return Object.fromEntries(new URLSearchParams(raw).entries());
+}
+
+function parseCookies(req) {
+  const header = String(req?.headers?.cookie ?? '');
+  const cookies = {};
+  if (!header) return cookies;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    try {
+      cookies[key] = decodeURIComponent(val);
+    } catch {
+      cookies[key] = val;
+    }
+  }
+  return cookies;
+}
+
+function sendHtml(res, status, html, extraHeaders = {}) {
+  res.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Frame-Options': 'DENY',
+    'Content-Security-Policy': "frame-ancestors 'none'",
+    ...extraHeaders,
+  });
+  res.end(html);
+}
+
 function serveStaticFile(res, baseDir, relPath) {
   const safePath = path.resolve(baseDir, relPath);
   if (!safePath.startsWith(baseDir) || !fs.existsSync(safePath) || fs.statSync(safePath).isDirectory()) {
@@ -73,14 +120,6 @@ export function createAppServer(options = {}) {
       tokens: options.mcpTokens,
       nowFn: store.nowFn,
     });
-  const mcpHandler = new McpStreamableHttpHandler({
-    store,
-    auth: mcpAuth,
-    allowedOrigins: options.mcpAllowedOrigins,
-    nowFn: store.nowFn,
-  });
-  mcpAuth.onRevokeMember = (memberId) => mcpHandler.revokeMemberSessions(memberId);
-
   function resolvePublicBaseUrl(req) {
     const configured = options.mcpPublicUrl ?? process.env.MCP_PUBLIC_URL;
     if (configured && String(configured).trim()) {
@@ -91,6 +130,77 @@ export function createAppServer(options = {}) {
     return `${proto}://${host}`;
   }
 
+  const mcpOAuth =
+    options.mcpOAuth ??
+    new McpOAuthManager({
+      auth: mcpAuth,
+      persistPath: options.mcpOAuthPath,
+      nowFn: store.nowFn,
+      clients: options.mcpOAuthClients,
+      registrationToken: options.mcpOAuthRegistrationToken,
+      approvalSecret: options.mcpOAuthApprovalSecret,
+      allowedRedirectHosts: options.mcpOAuthAllowedRedirectHosts,
+    });
+  mcpAuth.attachOAuthManager(mcpOAuth);
+
+  const mcpHandler = new McpStreamableHttpHandler({
+    store,
+    auth: mcpAuth,
+    allowedOrigins: options.mcpAllowedOrigins,
+    resolveBaseUrl: resolvePublicBaseUrl,
+    nowFn: store.nowFn,
+  });
+  mcpOAuth.onRevokeGrant = (grantId) => mcpHandler.revokeGrantSessions(grantId);
+  mcpAuth.onRevokeMember = (memberId) => {
+    mcpOAuth.revokeMemberGrants(memberId);
+    mcpHandler.revokeMemberSessions(memberId);
+  };
+
+  function buildOAuthCorsHeaders(req) {
+    const origin = req.headers.origin;
+    const isWildcard = mcpHandler.allowedOrigins.includes('*');
+    const headers = {
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Authorization, Content-Type, Accept',
+      'Access-Control-Expose-Headers': 'WWW-Authenticate',
+      'Cache-Control': 'no-store',
+    };
+    if (isWildcard) {
+      headers['Access-Control-Allow-Origin'] = '*';
+    } else if (origin && mcpHandler.isOriginAllowed(origin)) {
+      headers['Access-Control-Allow-Origin'] = origin;
+      headers.Vary = 'Origin';
+    }
+    return headers;
+  }
+
+  function sendOAuthJson(req, res, status, data, extraHeaders = {}) {
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      Pragma: 'no-cache',
+      ...buildOAuthCorsHeaders(req),
+      ...extraHeaders,
+    });
+    res.end(JSON.stringify(data));
+  }
+
+  function buildOAuthSummary(baseUrl) {
+    return {
+      issuer: baseUrl,
+      protectedResourceMetadata: `${baseUrl}/.well-known/oauth-protected-resource`,
+      authorizationServerMetadata: `${baseUrl}/.well-known/oauth-authorization-server`,
+      registrationEndpoint: `${baseUrl}/oauth/register`,
+      authorizationEndpoint: `${baseUrl}/oauth/authorize`,
+      tokenEndpoint: `${baseUrl}/oauth/token`,
+      revocationEndpoint: `${baseUrl}/oauth/revoke`,
+      pkceMethods: ['S256'],
+      dcrEnabled: true,
+      clients: mcpOAuth.listClients(),
+      grants: mcpOAuth.listGrants(),
+      stats: mcpOAuth.getStats(),
+    };
+  }
+
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const pathname = url.pathname;
@@ -99,6 +209,198 @@ export function createAppServer(options = {}) {
     try {
       if (pathname === '/mcp' || pathname === '/mcp/') {
         await mcpHandler.handleRequest(req, res, url);
+        return;
+      }
+
+      const isOAuthOrDiscoveryRoute =
+        pathname === '/.well-known/oauth-protected-resource' ||
+        pathname === '/.well-known/oauth-protected-resource/mcp' ||
+        pathname === '/.well-known/oauth-authorization-server' ||
+        pathname === '/oauth/register' ||
+        pathname === '/oauth/token' ||
+        pathname === '/oauth/revoke';
+
+      if (isOAuthOrDiscoveryRoute) {
+        const origin = req.headers.origin;
+        if (origin && !mcpHandler.isOriginAllowed(origin)) {
+          sendOAuthJson(req, res, 403, { error: 'Origin not allowed' });
+          return;
+        }
+        if (method === 'OPTIONS') {
+          res.writeHead(204, buildOAuthCorsHeaders(req));
+          res.end();
+          return;
+        }
+      }
+
+      if (
+        method === 'GET' &&
+        (pathname === '/.well-known/oauth-protected-resource' ||
+          pathname === '/.well-known/oauth-protected-resource/mcp')
+      ) {
+        const baseUrl = resolvePublicBaseUrl(req);
+        sendOAuthJson(req, res, 200, mcpOAuth.getProtectedResourceMetadata(baseUrl));
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/.well-known/oauth-authorization-server') {
+        const baseUrl = resolvePublicBaseUrl(req);
+        sendOAuthJson(req, res, 200, mcpOAuth.getAuthorizationServerMetadata(baseUrl));
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/oauth/register') {
+        const body = await readJsonBody(req);
+        const result = mcpOAuth.registerClient(body, {
+          authorizationHeader: req.headers.authorization,
+        });
+        sendOAuthJson(
+          req,
+          res,
+          result.statusCode,
+          result.body,
+          result.wwwAuthenticate ? { 'WWW-Authenticate': result.wwwAuthenticate } : {},
+        );
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/oauth/authorize') {
+        const baseUrl = resolvePublicBaseUrl(req);
+        const prepared = mcpOAuth.prepareAuthorization(url.searchParams, baseUrl);
+        if (!prepared.ok) {
+          if (prepared.redirect && prepared.redirectUrl) {
+            res.writeHead(302, { Location: prepared.redirectUrl, 'Cache-Control': 'no-store' });
+            res.end();
+            return;
+          }
+          sendHtml(
+            res,
+            prepared.statusCode ?? 400,
+            renderAuthorizePage({
+              fatalError: prepared.errorDescription,
+              errorCode: prepared.error,
+            }),
+          );
+          return;
+        }
+
+        const secureFlag = baseUrl.startsWith('https://') ? '; Secure' : '';
+        sendHtml(
+          res,
+          200,
+          renderAuthorizePage({
+            client: prepared.client,
+            pendingRequest: prepared.pendingRequest,
+            selectedMemberId: prepared.pendingRequest.memberHint,
+          }),
+          {
+            'Set-Cookie': `ats_oauth_csrf=${encodeURIComponent(prepared.pendingRequest.csrfToken)}; HttpOnly; SameSite=Lax; Path=/oauth/authorize${secureFlag}`,
+          },
+        );
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/oauth/authorize') {
+        const body = await readFormOrJsonBody(req);
+        const cookies = parseCookies(req);
+        const wantsJson = String(req.headers.accept ?? '').toLowerCase().includes('application/json');
+        const outcome = mcpOAuth.completeAuthorization({
+          requestId: body.request_id,
+          csrfToken: body.csrf_token,
+          cookieCsrfToken: cookies.ats_oauth_csrf,
+          decision: body.decision,
+          memberId: body.member_id,
+          credential: body.credential,
+        });
+
+        if (!outcome.ok) {
+          if (outcome.retryable && !wantsJson) {
+            sendHtml(
+              res,
+              outcome.statusCode ?? 401,
+              renderAuthorizePage({
+                client: outcome.client,
+                pendingRequest: outcome.pendingRequest,
+                selectedMemberId: outcome.selectedMemberId,
+                error: outcome.error,
+              }),
+            );
+            return;
+          }
+          if (wantsJson) {
+            sendJson(res, outcome.statusCode ?? 400, {
+              error: outcome.error ?? 'invalid_request',
+              error_description: outcome.errorDescription ?? outcome.error,
+            });
+            return;
+          }
+          sendHtml(
+            res,
+            outcome.statusCode ?? 400,
+            renderAuthorizePage({
+              fatalError: outcome.errorDescription ?? outcome.error,
+              errorCode: outcome.error,
+            }),
+          );
+          return;
+        }
+
+        const clearCookie = 'ats_oauth_csrf=; HttpOnly; SameSite=Lax; Path=/oauth/authorize; Max-Age=0';
+        if (wantsJson) {
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'Set-Cookie': clearCookie,
+          });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              denied: Boolean(outcome.denied),
+              redirectUrl: outcome.redirectUrl,
+              code: outcome.code,
+              state: outcome.state,
+              iss: outcome.iss,
+            }),
+          );
+          return;
+        }
+
+        res.writeHead(302, {
+          Location: outcome.redirectUrl,
+          'Cache-Control': 'no-store',
+          'Set-Cookie': clearCookie,
+        });
+        res.end();
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/oauth/token') {
+        const body = await readFormOrJsonBody(req);
+        const result = mcpOAuth.exchangeToken(body, {
+          authorizationHeader: req.headers.authorization,
+        });
+        sendOAuthJson(
+          req,
+          res,
+          result.statusCode,
+          result.body,
+          result.wwwAuthenticate ? { 'WWW-Authenticate': result.wwwAuthenticate } : {},
+        );
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/oauth/revoke') {
+        const body = await readFormOrJsonBody(req);
+        const result = mcpOAuth.revokeToken(body, {
+          authorizationHeader: req.headers.authorization,
+        });
+        sendOAuthJson(
+          req,
+          res,
+          result.statusCode,
+          result.body,
+          result.wwwAuthenticate ? { 'WWW-Authenticate': result.wwwAuthenticate } : {},
+        );
         return;
       }
 
@@ -118,9 +420,14 @@ export function createAppServer(options = {}) {
             protocolVersion: LATEST_PROTOCOL_VERSION,
             supportedProtocolVersions: [...SUPPORTED_PROTOCOL_VERSIONS],
             authentication: {
-              type: 'bearer',
+              type: 'oauth2',
+              methods: ['oauth2', 'bearer'],
               header: 'Authorization',
               scheme: 'Bearer',
+              protectedResourceMetadata: `${baseUrl}/.well-known/oauth-protected-resource`,
+              authorizationServerMetadata: `${baseUrl}/.well-known/oauth-authorization-server`,
+              registrationEndpoint: `${baseUrl}/oauth/register`,
+              pkce: 'S256',
             },
             tools: MCP_TOOLS.map((t) => ({ name: t.name, description: t.description })),
           }),
@@ -129,6 +436,8 @@ export function createAppServer(options = {}) {
       }
 
       if (method === 'GET' && pathname === '/api/health') {
+        const baseUrl = resolvePublicBaseUrl(req);
+        const oauthStats = mcpOAuth.getStats();
         sendJson(res, 200, {
           ok: true,
           service: 'ai-team-space',
@@ -139,6 +448,13 @@ export function createAppServer(options = {}) {
             protocolVersion: LATEST_PROTOCOL_VERSION,
             toolsCount: MCP_TOOLS.length,
             activeSessions: mcpHandler.getStats().totalActiveSessions,
+            oauth: {
+              enabled: true,
+              protectedResourceMetadata: `${baseUrl}/.well-known/oauth-protected-resource`,
+              authorizationServerMetadata: `${baseUrl}/.well-known/oauth-authorization-server`,
+              registeredClients: oauthStats.registeredClients,
+              activeGrants: oauthStats.activeGrants,
+            },
           },
         });
         return;
@@ -163,7 +479,8 @@ export function createAppServer(options = {}) {
       }
 
       if (method === 'GET' && pathname === '/api/mcp/connectors') {
-        const endpointUrl = `${resolvePublicBaseUrl(req)}/mcp`;
+        const baseUrl = resolvePublicBaseUrl(req);
+        const endpointUrl = `${baseUrl}/mcp`;
         const stats = mcpHandler.getStats();
         sendJson(res, 200, {
           endpointUrl,
@@ -171,6 +488,8 @@ export function createAppServer(options = {}) {
           protocolVersion: LATEST_PROTOCOL_VERSION,
           supportedProtocolVersions: [...SUPPORTED_PROTOCOL_VERSIONS],
           authScheme: 'Bearer',
+          authModes: ['oauth2_pkce_dcr', 'bearer'],
+          oauth: buildOAuthSummary(baseUrl),
           tools: MCP_TOOLS.map((t) => ({
             name: t.name,
             title: t.title,
@@ -179,6 +498,23 @@ export function createAppServer(options = {}) {
           })),
           stats,
           members: mcpAuth.listConnectors(endpointUrl, stats.byMember),
+        });
+        return;
+      }
+
+      const mcpRevokeGrantMatch = pathname.match(/^\/api\/mcp\/oauth\/grants\/([^/]+)\/revoke$/);
+      if (method === 'POST' && mcpRevokeGrantMatch) {
+        const grantId = decodeURIComponent(mcpRevokeGrantMatch[1]);
+        const revoked = mcpOAuth.revokeGrant(grantId);
+        if (!revoked) {
+          sendJson(res, 404, { error: `OAuth grant not found: ${grantId}` });
+          return;
+        }
+        const baseUrl = resolvePublicBaseUrl(req);
+        sendJson(res, 200, {
+          revoked: true,
+          grantId,
+          oauth: buildOAuthSummary(baseUrl),
         });
         return;
       }
@@ -450,5 +786,5 @@ export function createAppServer(options = {}) {
     mcpHandler.close();
   });
 
-  return { server, store, mcpAuth, mcpHandler };
+  return { server, store, mcpAuth, mcpOAuth, mcpHandler };
 }

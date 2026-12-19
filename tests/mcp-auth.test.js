@@ -1,10 +1,12 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { TEAM_ROSTER } from '../shared/roster.js';
 import { McpAuthManager } from '../server/mcpAuth.js';
+import { computeS256Challenge, McpOAuthManager } from '../server/mcpOAuth.js';
 
 const tempDirs = [];
 
@@ -150,6 +152,109 @@ describe('MCP Bearer Auth Manager', () => {
     assert.notEqual(rotated.token, revealed.token);
     assert.equal(auth.verifyToken(revealed.token), null);
     assert.equal(auth.verifyToken(rotated.token)?.memberId, 'claude');
+    assert.equal(revealed.guides.geminiOAuth.authType, 'oauth2');
+    assert.equal(revealed.guides.geminiOAuth.pkceMethod, 'S256');
     assert.deepEqual(revoked, ['claude']);
+  });
+
+  it('authenticates both static Bearer tokens and OAuth 2.1 access tokens with RFC 9728 resource_metadata', () => {
+    const auth = new McpAuthManager({
+      tokens: { gemini: 'static-gemini-token' },
+      env: {},
+    });
+    const oauth = new McpOAuthManager({ auth, env: {} });
+    auth.attachOAuthManager(oauth);
+
+    const reg = oauth.registerClient({
+      client_name: 'Gemini Client',
+      redirect_uris: ['https://gemini.google.com/cb'],
+    });
+    const verifier = crypto.randomBytes(32).toString('base64url');
+    const challenge = computeS256Challenge(verifier);
+    const prepared = oauth.prepareAuthorization(
+      {
+        client_id: reg.body.client_id,
+        redirect_uri: 'https://gemini.google.com/cb',
+        response_type: 'code',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        scope: 'mcp:read',
+      },
+      'https://space.example.com',
+    );
+    const approved = oauth.completeAuthorization({
+      requestId: prepared.pendingRequest.requestId,
+      csrfToken: prepared.pendingRequest.csrfToken,
+      cookieCsrfToken: prepared.pendingRequest.csrfToken,
+      decision: 'approve',
+      memberId: 'gemini',
+      credential: 'static-gemini-token',
+    });
+    const tokenRes = oauth.exchangeToken({
+      grant_type: 'authorization_code',
+      client_id: reg.body.client_id,
+      code: approved.code,
+      redirect_uri: 'https://gemini.google.com/cb',
+      code_verifier: verifier,
+    });
+
+    // Missing header includes RFC 9728 resource_metadata pointer
+    const unauth = auth.authenticateRequest(
+      { headers: {} },
+      {
+        resourceMetadataUrl: 'https://space.example.com/.well-known/oauth-protected-resource',
+        expectedResource: 'https://space.example.com/mcp',
+      },
+    );
+    assert.equal(unauth.ok, false);
+    assert.equal(unauth.statusCode, 401);
+    assert.ok(unauth.wwwAuthenticate.includes('resource_metadata="https://space.example.com/.well-known/oauth-protected-resource"'));
+
+    // Static Bearer still works
+    const bearerAuth = auth.authenticateRequest({
+      headers: { authorization: 'Bearer static-gemini-token' },
+    });
+    assert.equal(bearerAuth.ok, true);
+    assert.equal(bearerAuth.principal.authMethod, 'bearer');
+
+    // OAuth token works with matching audience, fails on mismatch
+    const oauthAuth = auth.authenticateRequest(
+      { headers: { authorization: `Bearer ${tokenRes.body.access_token}` } },
+      { expectedResource: 'https://space.example.com/mcp' },
+    );
+    assert.equal(oauthAuth.ok, true);
+    assert.equal(oauthAuth.principal.authMethod, 'oauth');
+    assert.equal(oauthAuth.principal.memberId, 'gemini');
+    assert.deepEqual(oauthAuth.principal.scopes, ['mcp:read']);
+
+    const wrongAud = auth.authenticateRequest(
+      { headers: { authorization: `Bearer ${tokenRes.body.access_token}` } },
+      { expectedResource: 'https://other.example.com/mcp' },
+    );
+    assert.equal(wrongAud.ok, false);
+    assert.equal(wrongAud.statusCode, 401);
+  });
+
+  it('enforces per-tool OAuth scopes via assertToolScope', () => {
+    const auth = new McpAuthManager({ tokens: { gemini: 'tok-g' }, env: {} });
+    const readOnlyPrincipal = auth.buildPrincipal('gemini', 'at-read', {
+      authMethod: 'oauth',
+      scopes: ['mcp:read'],
+    });
+
+    assert.doesNotThrow(() => auth.assertToolScope(readOnlyPrincipal, 'get_state'));
+    assert.doesNotThrow(() => auth.assertToolScope(readOnlyPrincipal, 'list_tasks'));
+    assert.throws(
+      () => auth.assertToolScope(readOnlyPrincipal, 'set_activity'),
+      (err) => err.statusCode === 403 && err.code === 'INSUFFICIENT_SCOPE',
+    );
+    assert.throws(
+      () => auth.assertToolScope(readOnlyPrincipal, 'post_event'),
+      (err) => err.statusCode === 403 && err.code === 'INSUFFICIENT_SCOPE',
+    );
+    assert.throws(
+      () => auth.assertToolScope(readOnlyPrincipal, 'request_approval'),
+      (err) => err.statusCode === 403 && err.code === 'INSUFFICIENT_SCOPE',
+    );
   });
 });

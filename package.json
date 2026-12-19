@@ -10,6 +10,6 @@
   "scripts": {
     "start": "node server/index.js",
     "test": "node --test tests/*.test.js",
-    "check": "node --check server/index.js && node --check server/app.js && node --check server/store.js && node --check server/mcpAuth.js && node --check server/mcpTools.js && node --check server/mcpTransport.js && node --check public/app.js && node --check public/components/mcpConnectorModal.js"
+    "check": "node --check server/index.js && node --check server/app.js && node --check server/store.js && node --check server/mcpAuth.js && node --check server/mcpOAuth.js && node --check server/mcpTools.js && node --check server/mcpTransport.js && node --check public/app.js && node --check public/components/mcpConnectorModal.js"
   }
 }

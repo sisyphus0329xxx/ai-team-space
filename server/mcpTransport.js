@@ -77,6 +77,7 @@ export class McpStreamableHttpHandler {
     this.auth = options.auth;
     this.serverInfo = options.serverInfo ?? SERVER_INFO;
     this.nowFn = options.nowFn ?? (() => Date.now());
+    this.resolveBaseUrl = options.resolveBaseUrl ?? null;
     this.allowedOrigins = parseAllowedOrigins(
       options.allowedOrigins ?? process.env.MCP_ALLOWED_ORIGINS,
     );
@@ -180,6 +181,8 @@ export class McpStreamableHttpHandler {
       id,
       memberId: principal.memberId,
       role: principal.role,
+      authMethod: principal.authMethod ?? 'bearer',
+      grantId: principal.grantId ?? null,
       protocolVersion,
       clientInfo: clientInfo ?? null,
       createdAt: now,
@@ -209,6 +212,17 @@ export class McpStreamableHttpHandler {
   revokeMemberSessions(memberId) {
     for (const [sessionId, session] of this.sessions.entries()) {
       if (session.memberId !== memberId) continue;
+      for (const stream of [...session.sseStreams]) {
+        this.cleanupSseStream(stream);
+      }
+      this.sessions.delete(sessionId);
+    }
+  }
+
+  revokeGrantSessions(grantId) {
+    if (!grantId) return;
+    for (const [sessionId, session] of this.sessions.entries()) {
+      if (session.grantId !== grantId) continue;
       for (const stream of [...session.sseStreams]) {
         this.cleanupSseStream(stream);
       }
@@ -369,7 +383,16 @@ export class McpStreamableHttpHandler {
       return;
     }
 
-    const authResult = this.auth.authenticateRequest(req);
+    const baseUrl = typeof this.resolveBaseUrl === 'function' ? this.resolveBaseUrl(req) : null;
+    const authResult = this.auth.authenticateRequest(
+      req,
+      baseUrl
+        ? {
+            resourceMetadataUrl: `${baseUrl}/.well-known/oauth-protected-resource`,
+            expectedResource: `${baseUrl}/mcp`,
+          }
+        : undefined,
+    );
     if (!authResult.ok) {
       this.writeJson(
         req,

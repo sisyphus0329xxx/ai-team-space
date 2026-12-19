@@ -29,12 +29,13 @@ npm start
 | P1-2 · 工位速读色光 | `shared/auraMap.js`, `public/components/office.js`, `public/styles.css` | 确定性色光语义环、悬停一秒速读卡、色盲友好图例与「仅高亮异常/待办」模式 |
 | P1-3 · 项目筛选 + 今日复盘 | `shared/retrospective.js`, `public/components/retroModal.js` | 多项目隔离筛选 (`AI 团队空间` / `Sisyphus AI` / `Rain 个人品牌`)、真实事件聚合复盘与 Notion Markdown 导出 |
 | P2 · 演练回放 | `shared/replayEngine.js`, `public/components/replayBar.js` | 3 套隔离演练剧本 + 逐帧时间轴/倍速/单步回放，严格隔离不污染实时状态 |
-| 远程 MCP 服务器（Streamable HTTP） | `server/mcpAuth.js`, `server/mcpTools.js`, `server/mcpTransport.js`, `public/components/mcpConnectorModal.js` | `/mcp` Streamable HTTP（`2025-06-18`）+ 5 工具（`get_state`/`post_event`/`set_activity`/`request_approval`/`list_tasks`）+ 每成员独立 Bearer 鉴权防冒用 + 网页端自定义连接器向导与真实自检 |
+| 远程 MCP 服务器（Streamable HTTP + OAuth 2.1） | `server/mcpOAuth.js`, `server/mcpAuth.js`, `server/mcpTools.js`, `server/mcpTransport.js`, `public/components/mcpConnectorModal.js` | `/mcp` Streamable HTTP（`2025-06-18`）+ 5 工具 + 标准 OAuth 2.1（DCR + Auth Code + PKCE S256 + RFC 9728/8414/8707/9207/7009）+ 静态 Bearer 兼容 + 连接器向导与双模式自检 |
 
-## 远程 MCP 服务器（Streamable HTTP）
+## 远程 MCP 服务器（Streamable HTTP + OAuth 2.1）
 
-- Endpoint：`http://127.0.0.1:4173/mcp`（服务发现：`GET /.well-known/mcp.json`）
-- 工具集：`get_state` / `post_event` / `set_activity` / `request_approval` / `list_tasks`
-- 鉴权：`Authorization: Bearer <token>`（支持 `MCP_BEARER_TOKENS` JSON/CSV、`MCP_BEARER_TOKEN` 单队长 Token，或本地默认 `0600` 自动签发持久化）
-- 成员网页端接入：点击页面右上角 **「🔌 MCP 接入」** 查看 Claude / ChatGPT 网页端自定义连接器配置并一键自检，详见 `docs/mcp-remote-connector.md`。
+- Endpoint：`http://127.0.0.1:4173/mcp`（服务发现：`GET /.well-known/mcp.json`、`GET /.well-known/oauth-protected-resource`、`GET /.well-known/oauth-authorization-server`）
+- OAuth 2.1：`POST /oauth/register`（DCR RFC 7591）、`GET/POST /oauth/authorize`（授权码 + PKCE `S256`）、`POST /oauth/token`（含 Refresh 轮换与复用吊销）、`POST /oauth/revoke`（RFC 7009）
+- 工具集：`get_state` / `post_event` / `set_activity` / `request_approval` / `list_tasks`（含 Scope 隔离与防冒用）
+- 兼容鉴权：保留每成员静态 `Authorization: Bearer <token>`（支持 `MCP_BEARER_TOKENS` JSON/CSV、`MCP_BEARER_TOKEN`，或本地默认 `0600` 自动签发持久化）
+- 接入向导：点击页面右上角 **「🔌 MCP 接入」** 查看 Gemini OAuth 2.1 / Claude / ChatGPT 接入配置、管理活跃授权并一键自检，详见 `docs/mcp-remote-connector.md`。
 

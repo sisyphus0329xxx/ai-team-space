@@ -37,7 +37,7 @@ const uiState = {
     loading: false,
     data: null,
     selectedMemberId: 'claude',
-    platform: 'claude',
+    platform: 'gemini',
     customEndpoint: '',
     revealedByMember: {},
     copiedKey: null,
@@ -642,6 +642,239 @@ rootEl?.addEventListener('click', async (event) => {
       }, 2000);
       return;
     }
+    if (action === 'mcp-revoke-oauth-grant') {
+      const grantId = btn.dataset.grantId;
+      await apiJson(`/api/mcp/oauth/grants/${encodeURIComponent(grantId)}/revoke`, {
+        method: 'POST',
+      });
+      uiState.mcpModal.data = await apiJson('/api/mcp/connectors');
+      uiState.mcpModal.feedback = `已吊销 OAuth 授权 ${grantId}，关联 Token 与活跃会话已失效。`;
+      render();
+      return;
+    }
+    if (action === 'mcp-run-oauth-self-test') {
+      const memberId = btn.dataset.memberId;
+      uiState.mcpModal.testRunning = true;
+      uiState.mcpModal.testResult = null;
+      uiState.mcpModal.feedback = null;
+      render();
+      const startedAt = performance.now();
+      let sessionId = null;
+      let accessToken = null;
+      let refreshToken = null;
+      let clientId = null;
+      try {
+        if (!window.crypto?.subtle) {
+          throw new Error('当前页面不支持 Web Crypto SubtleCrypto（请使用 HTTPS 或 localhost 访问以执行 PKCE S256 自检）');
+        }
+        const toBase64Url = (bytes) =>
+          btoa(String.fromCharCode(...new Uint8Array(bytes)))
+            .replace(/\+/g, '-')
+            .replace(/\//g, '_')
+            .replace(/=+$/g, '');
+
+        const prm = await apiJson('/.well-known/oauth-protected-resource');
+        const asMeta = await apiJson('/.well-known/oauth-authorization-server');
+        if (!asMeta.code_challenge_methods_supported?.includes('S256')) {
+          throw new Error('授权服务器元数据未声明支持 PKCE S256');
+        }
+
+        let revealed = uiState.mcpModal.revealedByMember[memberId];
+        if (!revealed) {
+          revealed = await apiJson(`/api/mcp/connectors/${encodeURIComponent(memberId)}/reveal`, {
+            method: 'POST',
+          });
+          uiState.mcpModal.revealedByMember[memberId] = revealed;
+        }
+
+        const redirectUri = `${window.location.origin}/oauth/self-test-callback`;
+        const regRes = await fetch('/oauth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            client_name: 'Browser OAuth Self-Test',
+            redirect_uris: [redirectUri],
+            token_endpoint_auth_method: 'none',
+          }),
+        });
+        const regBody = await regRes.json();
+        if (!regRes.ok) {
+          throw new Error(regBody.error_description ?? regBody.error ?? `DCR HTTP ${regRes.status}`);
+        }
+        clientId = regBody.client_id;
+
+        const verifierBytes = new Uint8Array(32);
+        window.crypto.getRandomValues(verifierBytes);
+        const codeVerifier = toBase64Url(verifierBytes);
+        const challengeDigest = await window.crypto.subtle.digest(
+          'SHA-256',
+          new TextEncoder().encode(codeVerifier),
+        );
+        const codeChallenge = toBase64Url(challengeDigest);
+        const stateBytes = new Uint8Array(12);
+        window.crypto.getRandomValues(stateBytes);
+        const oauthState = toBase64Url(stateBytes);
+
+        const authUrl = new URL('/oauth/authorize', window.location.origin);
+        authUrl.searchParams.set('response_type', 'code');
+        authUrl.searchParams.set('client_id', clientId);
+        authUrl.searchParams.set('redirect_uri', redirectUri);
+        authUrl.searchParams.set('code_challenge', codeChallenge);
+        authUrl.searchParams.set('code_challenge_method', 'S256');
+        authUrl.searchParams.set('scope', 'mcp:read offline_access');
+        authUrl.searchParams.set('state', oauthState);
+        authUrl.searchParams.set('resource', prm.resource);
+
+        const getAuthRes = await fetch(authUrl.pathname + authUrl.search, {
+          credentials: 'same-origin',
+        });
+        if (!getAuthRes.ok) {
+          throw new Error(`/oauth/authorize GET HTTP ${getAuthRes.status}`);
+        }
+        const authHtml = await getAuthRes.text();
+        const requestIdMatch = authHtml.match(/name="request_id"\s+value="([^"]*)"/);
+        const csrfMatch = authHtml.match(/name="csrf_token"\s+value="([^"]*)"/);
+        if (!requestIdMatch || !csrfMatch) {
+          throw new Error('未能从授权页提取 request_id / csrf_token');
+        }
+
+        const consentRes = await fetch('/oauth/authorize', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Accept: 'application/json',
+          },
+          body: new URLSearchParams({
+            request_id: requestIdMatch[1],
+            csrf_token: csrfMatch[1],
+            member_id: memberId,
+            credential: revealed.token,
+            decision: 'approve',
+          }),
+        });
+        const consentBody = await consentRes.json();
+        if (!consentRes.ok || !consentBody.code) {
+          throw new Error(consentBody.error_description ?? consentBody.error ?? `Consent HTTP ${consentRes.status}`);
+        }
+
+        const tokenRes = await fetch('/oauth/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            grant_type: 'authorization_code',
+            client_id: clientId,
+            code: consentBody.code,
+            redirect_uri: redirectUri,
+            code_verifier: codeVerifier,
+            resource: prm.resource,
+          }),
+        });
+        const tokenBody = await tokenRes.json();
+        if (!tokenRes.ok || !tokenBody.access_token) {
+          throw new Error(tokenBody.error_description ?? tokenBody.error ?? `Token HTTP ${tokenRes.status}`);
+        }
+        accessToken = tokenBody.access_token;
+        refreshToken = tokenBody.refresh_token;
+
+        const authHeaders = {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          Authorization: `Bearer ${accessToken}`,
+        };
+
+        const initRes = await fetch('/mcp', {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: {
+              protocolVersion: '2025-06-18',
+              capabilities: {},
+              clientInfo: { name: 'browser-oauth-self-test', version: '1.0.0' },
+            },
+          }),
+        });
+        const initBody = await initRes.json();
+        if (!initRes.ok || initBody.error) {
+          throw new Error(initBody.error?.message ?? `initialize HTTP ${initRes.status}`);
+        }
+        sessionId = initRes.headers.get('mcp-session-id');
+        const sessionHeaders = {
+          ...authHeaders,
+          ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
+        };
+
+        const notifRes = await fetch('/mcp', {
+          method: 'POST',
+          headers: sessionHeaders,
+          body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+        });
+        if (notifRes.status !== 202) {
+          throw new Error(`notifications/initialized expected 202, got ${notifRes.status}`);
+        }
+
+        const listRes = await fetch('/mcp', {
+          method: 'POST',
+          headers: sessionHeaders,
+          body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+        });
+        const listBody = await listRes.json();
+        const tools = (listBody.result?.tools ?? []).map((t) => t.name);
+
+        const stateRes = await fetch('/mcp', {
+          method: 'POST',
+          headers: sessionHeaders,
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 3,
+            method: 'tools/call',
+            params: { name: 'get_state', arguments: { includeEvents: false } },
+          }),
+        });
+        const stateBody = await stateRes.json();
+        if (stateBody.result?.isError) {
+          throw new Error(stateBody.result.content?.[0]?.text ?? 'get_state failed');
+        }
+        const memberCount = stateBody.result?.structuredContent?.members?.length ?? 0;
+
+        if (sessionId) {
+          await fetch('/mcp', {
+            method: 'DELETE',
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              'Mcp-Session-Id': sessionId,
+            },
+          });
+        }
+        if (refreshToken && clientId) {
+          await fetch('/oauth/revoke', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({ client_id: clientId, token: refreshToken }),
+          });
+        }
+
+        uiState.mcpModal.testResult = {
+          ok: true,
+          mode: 'OAuth 2.1 PKCE',
+          protocolVersion: initBody.result?.protocolVersion ?? '2025-06-18',
+          sessionId: sessionId ?? 'stateless',
+          tools,
+          memberCount,
+          latencyMs: Math.round(performance.now() - startedAt),
+        };
+        uiState.mcpModal.data = await apiJson('/api/mcp/connectors');
+      } catch (testErr) {
+        uiState.mcpModal.testResult = { ok: false, mode: 'OAuth 2.1 PKCE', error: testErr.message };
+      } finally {
+        uiState.mcpModal.testRunning = false;
+        render();
+      }
+      return;
+    }
     if (action === 'mcp-run-self-test') {
       const memberId = btn.dataset.memberId;
       uiState.mcpModal.testRunning = true;
@@ -733,6 +966,7 @@ rootEl?.addEventListener('click', async (event) => {
 
         uiState.mcpModal.testResult = {
           ok: true,
+          mode: 'Bearer',
           protocolVersion: initBody.result?.protocolVersion ?? '2025-06-18',
           sessionId: sessionId ?? 'stateless',
           tools,
@@ -741,7 +975,7 @@ rootEl?.addEventListener('click', async (event) => {
         };
         uiState.mcpModal.data = await apiJson('/api/mcp/connectors');
       } catch (testErr) {
-        uiState.mcpModal.testResult = { ok: false, error: testErr.message };
+        uiState.mcpModal.testResult = { ok: false, mode: 'Bearer', error: testErr.message };
       } finally {
         uiState.mcpModal.testRunning = false;
         render();
