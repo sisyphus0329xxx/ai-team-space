@@ -15,6 +15,11 @@ import {
   DEFAULT_TOKEN_LIMIT,
   evaluateBudgetState,
 } from '../shared/budgetGuard.js';
+import {
+  buildDailyRetrospective,
+  computeProjectSummaries,
+  filterSnapshotByProject,
+} from '../shared/retrospective.js';
 import { EventBus } from './eventBus.js';
 import { createInitialSeed } from './seed.js';
 
@@ -691,7 +696,12 @@ export class TeamSpaceStore {
   }
 
   getSnapshot(atTime) {
-    const now = atTime ?? this.nowFn();
+    const now =
+      typeof atTime === 'number'
+        ? atTime
+        : typeof atTime === 'object' && atTime !== null && typeof atTime.atTime === 'number'
+          ? atTime.atTime
+          : this.nowFn();
     this.evaluateStaleEscalations(now);
 
     const allEvents = this.eventBus.getAll();
@@ -737,7 +747,7 @@ export class TeamSpaceStore {
         : pendingApprovals[0]?.title ?? null,
     };
 
-    return {
+    const snapshot = {
       serverTime: now,
       staleThresholdSec: STALE_THRESHOLDS_MS.L1_SOFT / 1000,
       staleThresholdsSec: {
@@ -758,5 +768,20 @@ export class TeamSpaceStore {
       recentEvents: this.eventBus.query({ limit: 50 }),
       widget,
     };
+
+    const projectId = typeof atTime === 'object' && atTime !== null ? atTime.projectId : undefined;
+    return filterSnapshotByProject(snapshot, projectId);
+  }
+
+  getProjects() {
+    return computeProjectSummaries(this.getSnapshot());
+  }
+
+  getDailyRetrospective(options = {}) {
+    const snap = this.getSnapshot();
+    return buildDailyRetrospective(snap, this.eventBus.getAll(), {
+      now: options.now ?? this.nowFn(),
+      projectId: options.projectId,
+    });
   }
 }

@@ -70,7 +70,28 @@ export function createAppServer(options = {}) {
       }
 
       if (method === 'GET' && pathname === '/api/state') {
-        sendJson(res, 200, store.getSnapshot());
+        const projectId = url.searchParams.get('projectId') || undefined;
+        sendJson(res, 200, store.getSnapshot(projectId ? { projectId } : undefined));
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/projects') {
+        sendJson(res, 200, { projects: store.getProjects() });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/retrospective/today') {
+        const projectId = url.searchParams.get('projectId') || undefined;
+        const retro = store.getDailyRetrospective({ projectId });
+        if (url.searchParams.get('format') === 'markdown') {
+          res.writeHead(200, {
+            'Content-Type': 'text/markdown; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          res.end(retro.markdown);
+          return;
+        }
+        sendJson(res, 200, retro);
         return;
       }
 

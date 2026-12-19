@@ -2,10 +2,13 @@ import { escapeHtml, renderIsometricOffice, renderMemberInspector } from './comp
 import { renderTeamInternalPanel } from './components/internalPanel.js';
 import { renderApprovalDrawer } from './components/approvalDrawer.js';
 import { renderBudgetBar } from './components/budgetBar.js';
+import { renderProjectFilterBar, renderRetroModal } from './components/retroModal.js';
+import { filterSnapshotByProject } from '/shared/retrospective.js';
 
 const uiState = {
   snapshot: null,
   selectedMemberId: null,
+  activeProjectId: 'ALL',
   internalExpanded: false,
   budgetDetailExpanded: false,
   focusAlertsOnly: false,
@@ -20,6 +23,11 @@ const uiState = {
     selectedIds: new Set(),
     notes: {},
     feedback: null,
+  },
+  retroModal: {
+    open: false,
+    data: null,
+    copied: false,
   },
 };
 
@@ -129,7 +137,8 @@ function render() {
     return;
   }
 
-  const snap = uiState.snapshot;
+  const rawSnap = uiState.snapshot;
+  const snap = filterSnapshotByProject(rawSnap, uiState.activeProjectId);
   const selectedMember = snap.members.find((m) => m.profile.id === uiState.selectedMemberId) ?? null;
   const pendingCount = snap.approvals.filter((a) => a.status === 'PENDING').length;
 
@@ -137,7 +146,7 @@ function render() {
     <header class="top-bar">
       <div class="brand-block">
         <h1>AI 团队空间</h1>
-        <span class="subtitle">等距像素办公室 · 统一事件总线 · 分层 STALE · 集中审批抽屉</span>
+        <span class="subtitle">等距像素办公室 · 统一事件总线 · 分层 STALE · 集中审批 · 预算熔断 · 项目复盘</span>
       </div>
       <div class="top-bar-actions">
         <button type="button"
@@ -153,12 +162,17 @@ function render() {
       </div>
     </header>
     ${uiState.error ? `<div class="error-banner" role="alert">${escapeHtml(uiState.error)}</div>` : ''}
+    ${renderProjectFilterBar(snap.projects, uiState.activeProjectId)}
     ${renderBudgetBar(snap.budget, uiState.budgetDetailExpanded)}
-    ${renderIsometricOffice(snap, uiState.selectedMemberId, { focusAlertsOnly: uiState.focusAlertsOnly })}
+    ${renderIsometricOffice(snap, uiState.selectedMemberId, {
+      focusAlertsOnly: uiState.focusAlertsOnly,
+      activeProjectId: uiState.activeProjectId,
+    })}
     ${renderMemberInspector(selectedMember)}
     ${renderPrimaryColumns(snap)}
     ${renderTeamInternalPanel(snap, uiState.internalExpanded, uiState.internalFeedback)}
     ${renderApprovalDrawer(snap, uiState.approvalDrawer)}
+    ${renderRetroModal(uiState.retroModal)}
   `;
 }
 
@@ -171,17 +185,52 @@ rootEl?.addEventListener('input', (event) => {
 
 rootEl?.addEventListener('click', async (event) => {
   const target = event.target;
-  if (target.closest('[data-stop-propagation="true"]') && target.dataset.action === 'close-approval-drawer' && !target.classList.contains('icon-btn')) {
+  if (
+    target.closest('[data-stop-propagation="true"]') &&
+    (target.dataset.action === 'close-approval-drawer' || target.dataset.action === 'close-retro-modal') &&
+    !target.classList.contains('icon-btn')
+  ) {
     return;
   }
   const btn = target.closest('[data-action]');
   if (!btn) return;
-  if (btn.classList.contains('drawer-backdrop') && target !== btn) return;
+  if ((btn.classList.contains('drawer-backdrop') || btn.classList.contains('modal-backdrop')) && target !== btn) {
+    return;
+  }
   const action = btn.dataset.action;
 
   try {
     if (action === 'refresh') {
       await refreshState();
+      return;
+    }
+    if (action === 'select-project') {
+      uiState.activeProjectId = btn.dataset.projectId ?? 'ALL';
+      render();
+      return;
+    }
+    if (action === 'open-retro-modal') {
+      uiState.retroModal.open = true;
+      uiState.retroModal.data = null;
+      uiState.retroModal.copied = false;
+      render();
+      const qs = uiState.activeProjectId !== 'ALL' ? `?projectId=${encodeURIComponent(uiState.activeProjectId)}` : '';
+      uiState.retroModal.data = await apiJson(`/api/retrospective/today${qs}`);
+      render();
+      return;
+    }
+    if (action === 'close-retro-modal') {
+      uiState.retroModal.open = false;
+      render();
+      return;
+    }
+    if (action === 'copy-retro-md') {
+      const md = uiState.retroModal.data?.markdown ?? '';
+      if (navigator.clipboard && md) {
+        await navigator.clipboard.writeText(md);
+      }
+      uiState.retroModal.copied = true;
+      render();
       return;
     }
     if (action === 'toggle-focus-alerts') {
