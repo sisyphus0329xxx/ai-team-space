@@ -29,3 +29,12 @@ npm start
 | P1-2 · 工位速读色光 | `shared/auraMap.js`, `public/components/office.js`, `public/styles.css` | 确定性色光语义环、悬停一秒速读卡、色盲友好图例与「仅高亮异常/待办」模式 |
 | P1-3 · 项目筛选 + 今日复盘 | `shared/retrospective.js`, `public/components/retroModal.js` | 多项目隔离筛选 (`AI 团队空间` / `Sisyphus AI` / `Rain 个人品牌`)、真实事件聚合复盘与 Notion Markdown 导出 |
 | P2 · 演练回放 | `shared/replayEngine.js`, `public/components/replayBar.js` | 3 套隔离演练剧本 + 逐帧时间轴/倍速/单步回放，严格隔离不污染实时状态 |
+| 远程 MCP 服务器（Streamable HTTP） | `server/mcpAuth.js`, `server/mcpTools.js`, `server/mcpTransport.js`, `public/components/mcpConnectorModal.js` | `/mcp` Streamable HTTP（`2025-06-18`）+ 5 工具（`get_state`/`post_event`/`set_activity`/`request_approval`/`list_tasks`）+ 每成员独立 Bearer 鉴权防冒用 + 网页端自定义连接器向导与真实自检 |
+
+## 远程 MCP 服务器（Streamable HTTP）
+
+- Endpoint：`http://127.0.0.1:4173/mcp`（服务发现：`GET /.well-known/mcp.json`）
+- 工具集：`get_state` / `post_event` / `set_activity` / `request_approval` / `list_tasks`
+- 鉴权：`Authorization: Bearer <token>`（支持 `MCP_BEARER_TOKENS` JSON/CSV、`MCP_BEARER_TOKEN` 单队长 Token，或本地默认 `0600` 自动签发持久化）
+- 成员网页端接入：点击页面右上角 **「🔌 MCP 接入」** 查看 Claude / ChatGPT 网页端自定义连接器配置并一键自检，详见 `docs/mcp-remote-connector.md`。
+
