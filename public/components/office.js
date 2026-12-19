@@ -1,3 +1,5 @@
+import { AURA_LEGEND, resolveWorkstationAura } from '/shared/auraMap.js';
+
 export function escapeHtml(str) {
   return String(str ?? '')
     .replaceAll('&', '&amp;')
@@ -13,13 +15,15 @@ const STATUS_LABELS = {
   NEEDS_YOU: '需要你',
   IDLE: '空闲打盹',
   STALE: 'STALE >60s',
+  PAUSED_BUDGET: '预算熔断暂停',
+  BLOCKED: '阻塞',
   DONE: '已交付',
 };
 
 function renderPixelAvatar(profile, status, animate) {
   const raisedHand = status === 'NEEDS_YOU';
   const typing = status === 'WORKING' && animate;
-  const closedEyes = status === 'IDLE' || status === 'STALE';
+  const closedEyes = status === 'IDLE' || status === 'STALE' || status === 'PAUSED_BUDGET';
 
   return `
     <svg viewBox="0 0 32 32" width="46" height="46"
@@ -69,6 +73,10 @@ function getBubbleGlyph(status) {
       return '?';
     case 'NEEDS_YOU':
       return '✋';
+    case 'PAUSED_BUDGET':
+      return '⛔';
+    case 'BLOCKED':
+      return '!';
     case 'IDLE':
       return 'Zzz';
     case 'STALE':
@@ -80,10 +88,15 @@ function getBubbleGlyph(status) {
   }
 }
 
-export function renderIsometricOffice(snapshot, selectedMemberId) {
+export function renderIsometricOffice(snapshot, selectedMemberId, options = {}) {
+  const focusAlertsOnly = Boolean(options.focusAlertsOnly);
+  const activeProjectId = options.activeProjectId ?? 'ALL';
+  const budgetByMember = snapshot.budget?.byMember ?? {};
+
   const desksHtml = snapshot.members
     .map((m) => {
       const { profile, status, animationActive, isStale } = m;
+      const aura = resolveWorkstationAura(m);
       const selectedClass = selectedMemberId === profile.id ? 'is-selected' : '';
       const captainClass = profile.isCaptain ? 'is-captain' : '';
       const staleClass = isStale ? 'is-stale' : '';
@@ -98,18 +111,26 @@ export function renderIsometricOffice(snapshot, selectedMemberId) {
               ? 'STALE-L1 >60s'
               : STATUS_LABELS[status] ?? status;
 
+      const dimmedByAlert = focusAlertsOnly && !aura.isAlert;
+      const dimmedByProject =
+        activeProjectId !== 'ALL' && m.currentProjectId !== activeProjectId;
+      const dimmedClass = dimmedByAlert || dimmedByProject ? 'is-dimmed' : '';
+      const memberTokenShare = budgetByMember[profile.id]?.sharePct ?? 0;
+
       return `
         <button type="button"
-          class="workstation-node ${captainClass} ${selectedClass} ${staleClass} tier-${staleTier.toLowerCase()} status-${statusSlug}"
+          class="workstation-node ${captainClass} ${selectedClass} ${staleClass} ${dimmedClass} ${aura.className} pulse-${aura.pulseMode} tier-${staleTier.toLowerCase()} status-${statusSlug}"
           data-action="select-member"
           data-member-id="${escapeHtml(profile.id)}"
           data-status="${escapeHtml(status)}"
           data-business-status="${escapeHtml(m.businessStatus ?? status)}"
           data-freshness-tier="${escapeHtml(staleTier)}"
+          data-aura="${escapeHtml(aura.key)}"
           data-stale="${String(isStale)}"
-          style="left:${profile.deskPos.x}%;top:${profile.deskPos.y}%;">
+          style="left:${profile.deskPos.x}%;top:${profile.deskPos.y}%;--aura-color:${aura.color};--aura-glow:${aura.glow};">
+          <span class="workstation-aura-ring" aria-hidden="true"></span>
           <span class="status-bubble bubble-${statusSlug} ${animationActive ? 'bubble-animated' : 'bubble-static'}">
-            ${staleTier === 'STALE_L2' ? '⚠ L2' : staleTier === 'OFFLINE' ? 'OFF' : getBubbleGlyph(status)}
+            ${aura.glyph} ${staleTier === 'STALE_L2' ? 'L2' : staleTier === 'OFFLINE' ? 'OFF' : getBubbleGlyph(status)}
           </span>
           <div class="desk-cluster">
             ${renderPixelAvatar(profile, status, animationActive)}
@@ -121,26 +142,47 @@ export function renderIsometricOffice(snapshot, selectedMemberId) {
             <strong>${escapeHtml(profile.name)}</strong>
             <span class="desk-status-tag">${escapeHtml(staleLabel)}</span>
           </div>
+          <div class="workstation-quickread" role="tooltip">
+            <div class="qr-head">
+              <span class="qr-swatch" style="background:${aura.color}"></span>
+              <strong>${escapeHtml(aura.label)}</strong>
+              <span class="mono-dim">${m.staleAgeSec}s</span>
+            </div>
+            <div class="qr-summary">${escapeHtml(m.summary)}</div>
+            <div class="qr-meta">Token占比 ${memberTokenShare}% · 来源 ${escapeHtml(m.lastEventSource)}</div>
+          </div>
         </button>
       `;
     })
     .join('');
 
+  const legendHtml = AURA_LEGEND.map(
+    (item) => `
+      <span class="aura-legend-item">
+        <i class="aura-dot" style="background:${item.color};box-shadow:0 0 6px ${item.glow}"></i>
+        <span>${item.glyph} ${item.label}</span>
+      </span>
+    `,
+  ).join('');
+
   return `
     <section class="office-stage" aria-label="等距像素办公室主舞台">
       <div class="office-stage-header">
         <div>
-          <span class="pill-live">真实事件驱动 · 分层 STALE 状态机 · 无假进度</span>
+          <span class="pill-live">真实事件驱动 · 工位速读色光 · 无假进度</span>
           <h2>AI 团队等距像素办公室（7 工位）</h2>
         </div>
-        <div class="office-legend-mini">
-          <span>⌨️ 工作中</span>
-          <span>? 等拍板</span>
-          <span>✋ 需要你</span>
-          <span>Zzz 空闲</span>
-          <span>⏸ L1(&gt;60s停动画)</span>
-          <span>⚠ L2(&gt;5m告警)</span>
+        <div class="office-stage-controls">
+          <button type="button"
+            class="chip-btn ${focusAlertsOnly ? 'active' : ''}"
+            data-action="toggle-focus-alerts"
+            aria-pressed="${String(focusAlertsOnly)}">
+            ${focusAlertsOnly ? '⚡ 仅看异常/待办（已开启）' : '⚡ 仅高亮异常/待办'}
+          </button>
         </div>
+      </div>
+      <div class="aura-legend-strip" aria-label="工位速读色光图例">
+        ${legendHtml}
       </div>
       <div class="iso-canvas">
         <div class="iso-floor-plane" aria-hidden="true">

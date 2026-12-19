@@ -527,3 +527,89 @@ body {
   border: 1px solid var(--border);
   color: #cbd5e1;
 }
+
+/* P1-2 Workstation Quick-Read Ambient Aura & Hover Popover */
+.aura-legend-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  font-size: 11px;
+  color: #cbd5e1;
+}
+.aura-legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.aura-dot { width: 9px; height: 9px; border-radius: 999px; display: inline-block; }
+
+.workstation-node {
+  border-color: var(--aura-color, rgba(148, 163, 184, 0.3));
+  box-shadow: 0 0 18px var(--aura-glow, transparent), inset 0 0 10px rgba(255, 255, 255, 0.03);
+}
+.workstation-aura-ring {
+  position: absolute;
+  inset: -4px;
+  border-radius: 16px;
+  border: 2px solid var(--aura-color, transparent);
+  opacity: 0.45;
+  pointer-events: none;
+}
+.workstation-node.pulse-breathe .workstation-aura-ring {
+  animation: aura-breathe 2.4s ease-in-out infinite;
+}
+.workstation-node.pulse-beacon .workstation-aura-ring {
+  animation: aura-beacon 1.3s ease-in-out infinite;
+}
+.workstation-node.pulse-static-alert .workstation-aura-ring {
+  opacity: 0.9;
+  box-shadow: 0 0 16px var(--aura-glow);
+}
+.workstation-node.pulse-none .workstation-aura-ring {
+  border-style: dashed;
+  opacity: 0.3;
+  animation: none !important;
+}
+.workstation-node.is-dimmed {
+  opacity: 0.25 !important;
+  filter: grayscale(0.8);
+}
+
+.workstation-quickread {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: 220px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(9, 14, 28, 0.96);
+  border: 1px solid var(--aura-color, var(--border));
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+  text-align: left;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.15s ease;
+  z-index: 25;
+}
+.workstation-node:hover .workstation-quickread,
+.workstation-node:focus-visible .workstation-quickread {
+  opacity: 1;
+  visibility: visible;
+}
+.qr-head { display: flex; align-items: center; gap: 6px; font-size: 11px; margin-bottom: 4px; }
+.qr-swatch { width: 8px; height: 8px; border-radius: 999px; }
+.qr-summary { font-size: 11px; color: #e2e8f0; line-height: 1.35; margin-bottom: 4px; }
+.qr-meta { font-size: 10px; color: var(--muted); }
+
+@keyframes aura-breathe {
+  0%, 100% { opacity: 0.32; transform: scale(1); }
+  50% { opacity: 0.72; transform: scale(1.03); }
+}
+
+@keyframes aura-beacon {
+  0%, 100% { opacity: 0.45; box-shadow: 0 0 8px var(--aura-glow); }
+  50% { opacity: 0.95; box-shadow: 0 0 22px var(--aura-glow); }
+}

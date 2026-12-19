@@ -8,6 +8,7 @@ const uiState = {
   selectedMemberId: null,
   internalExpanded: false,
   budgetDetailExpanded: false,
+  focusAlertsOnly: false,
   sseConnected: false,
   error: null,
   internalFeedback: null,
@@ -153,7 +154,7 @@ function render() {
     </header>
     ${uiState.error ? `<div class="error-banner" role="alert">${escapeHtml(uiState.error)}</div>` : ''}
     ${renderBudgetBar(snap.budget, uiState.budgetDetailExpanded)}
-    ${renderIsometricOffice(snap, uiState.selectedMemberId)}
+    ${renderIsometricOffice(snap, uiState.selectedMemberId, { focusAlertsOnly: uiState.focusAlertsOnly })}
     ${renderMemberInspector(selectedMember)}
     ${renderPrimaryColumns(snap)}
     ${renderTeamInternalPanel(snap, uiState.internalExpanded, uiState.internalFeedback)}
@@ -181,6 +182,11 @@ rootEl?.addEventListener('click', async (event) => {
   try {
     if (action === 'refresh') {
       await refreshState();
+      return;
+    }
+    if (action === 'toggle-focus-alerts') {
+      uiState.focusAlertsOnly = !uiState.focusAlertsOnly;
+      render();
       return;
     }
     if (action === 'toggle-budget-detail') {
