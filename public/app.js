@@ -3,7 +3,9 @@ import { renderTeamInternalPanel } from './components/internalPanel.js';
 import { renderApprovalDrawer } from './components/approvalDrawer.js';
 import { renderBudgetBar } from './components/budgetBar.js';
 import { renderProjectFilterBar, renderRetroModal } from './components/retroModal.js';
+import { renderReplayBar } from './components/replayBar.js';
 import { filterSnapshotByProject } from '/shared/retrospective.js';
+import { reconstructSnapshotAtFrame } from '/shared/replayEngine.js';
 
 const uiState = {
   snapshot: null,
@@ -28,6 +30,16 @@ const uiState = {
     open: false,
     data: null,
     copied: false,
+  },
+  replay: {
+    active: false,
+    sourceId: 'drill-approval-chain',
+    title: '演练1：审批硬闸门全链路',
+    frames: [],
+    frameIndex: 0,
+    playing: false,
+    speed: 1,
+    timerId: null,
   },
 };
 
@@ -130,6 +142,33 @@ function renderPrimaryColumns(snapshot) {
   `;
 }
 
+function stopReplayTimer() {
+  if (uiState.replay.timerId) {
+    window.clearInterval(uiState.replay.timerId);
+    uiState.replay.timerId = null;
+  }
+  uiState.replay.playing = false;
+}
+
+function startReplayTimer() {
+  stopReplayTimer();
+  uiState.replay.playing = true;
+  const intervalMs = Math.max(300, Math.round(1400 / uiState.replay.speed));
+  uiState.replay.timerId = window.setInterval(() => {
+    if (!uiState.replay.active || uiState.replay.frames.length === 0) {
+      stopReplayTimer();
+      return;
+    }
+    if (uiState.replay.frameIndex >= uiState.replay.frames.length - 1) {
+      stopReplayTimer();
+      render();
+      return;
+    }
+    uiState.replay.frameIndex += 1;
+    render();
+  }, intervalMs);
+}
+
 function render() {
   if (!rootEl) return;
   if (!uiState.snapshot) {
@@ -137,7 +176,17 @@ function render() {
     return;
   }
 
-  const rawSnap = uiState.snapshot;
+  const rawSnap =
+    uiState.replay.active && uiState.replay.frames.length > 0
+      ? reconstructSnapshotAtFrame(uiState.replay.frames, uiState.replay.frameIndex, {
+          baseTasks: uiState.snapshot.tasks,
+          baseHandoffs: uiState.snapshot.handoffs,
+          baseDigest: uiState.snapshot.digest,
+          baseRoutines: uiState.snapshot.routines,
+          baseNotionInbox: uiState.snapshot.notionInbox,
+        })
+      : uiState.snapshot;
+
   const snap = filterSnapshotByProject(rawSnap, uiState.activeProjectId);
   const selectedMember = snap.members.find((m) => m.profile.id === uiState.selectedMemberId) ?? null;
   const pendingCount = snap.approvals.filter((a) => a.status === 'PENDING').length;
@@ -146,9 +195,14 @@ function render() {
     <header class="top-bar">
       <div class="brand-block">
         <h1>AI 团队空间</h1>
-        <span class="subtitle">等距像素办公室 · 统一事件总线 · 分层 STALE · 集中审批 · 预算熔断 · 项目复盘</span>
+        <span class="subtitle">等距像素办公室 · 统一事件总线 · 分层 STALE · 集中审批 · 预算熔断 · 项目复盘 · 演练回放</span>
       </div>
       <div class="top-bar-actions">
+        <button type="button"
+          class="btn-secondary ${uiState.replay.active ? 'btn-primary' : ''}"
+          data-action="toggle-replay-mode">
+          🎬 ${uiState.replay.active ? '退出回放' : '演练回放'}
+        </button>
         <button type="button"
           class="btn-approval-trigger ${pendingCount > 0 ? 'has-pending' : ''}"
           data-action="open-approval-drawer">
@@ -162,6 +216,7 @@ function render() {
       </div>
     </header>
     ${uiState.error ? `<div class="error-banner" role="alert">${escapeHtml(uiState.error)}</div>` : ''}
+    ${renderReplayBar(uiState.replay)}
     ${renderProjectFilterBar(snap.projects, uiState.activeProjectId)}
     ${renderBudgetBar(snap.budget, uiState.budgetDetailExpanded)}
     ${renderIsometricOffice(snap, uiState.selectedMemberId, {
@@ -180,6 +235,13 @@ rootEl?.addEventListener('input', (event) => {
   const input = event.target.closest('[data-approval-note]');
   if (input) {
     uiState.approvalDrawer.notes[input.dataset.approvalNote] = input.value;
+    return;
+  }
+  const slider = event.target.closest('[data-replay-slider]');
+  if (slider) {
+    stopReplayTimer();
+    uiState.replay.frameIndex = Number(slider.value);
+    render();
   }
 });
 
@@ -202,6 +264,85 @@ rootEl?.addEventListener('click', async (event) => {
   try {
     if (action === 'refresh') {
       await refreshState();
+      return;
+    }
+    if (action === 'toggle-replay-mode') {
+      if (uiState.replay.active) {
+        stopReplayTimer();
+        uiState.replay.active = false;
+        render();
+        return;
+      }
+      const data = await apiJson('/api/replay/drill/drill-approval-chain', { method: 'POST' });
+      uiState.replay.active = true;
+      uiState.replay.sourceId = data.scenario.id;
+      uiState.replay.title = data.scenario.name;
+      uiState.replay.frames = data.frames;
+      uiState.replay.frameIndex = 0;
+      render();
+      return;
+    }
+    if (action === 'exit-replay') {
+      stopReplayTimer();
+      uiState.replay.active = false;
+      render();
+      return;
+    }
+    if (action === 'replay-load-drill') {
+      stopReplayTimer();
+      const id = btn.dataset.scenarioId;
+      const data = await apiJson(`/api/replay/drill/${encodeURIComponent(id)}`, { method: 'POST' });
+      uiState.replay.active = true;
+      uiState.replay.sourceId = data.scenario.id;
+      uiState.replay.title = data.scenario.name;
+      uiState.replay.frames = data.frames;
+      uiState.replay.frameIndex = 0;
+      render();
+      return;
+    }
+    if (action === 'replay-load-live') {
+      stopReplayTimer();
+      const data = await apiJson('/api/replay/timeline');
+      uiState.replay.active = true;
+      uiState.replay.sourceId = 'live';
+      uiState.replay.title = '实时事件总线时间轴回放（只读）';
+      uiState.replay.frames = data.frames;
+      uiState.replay.frameIndex = Math.max(0, data.frames.length - 1);
+      render();
+      return;
+    }
+    if (action === 'replay-step') {
+      stopReplayTimer();
+      const delta = Number(btn.dataset.delta ?? 0);
+      uiState.replay.frameIndex = Math.max(
+        0,
+        Math.min(uiState.replay.frames.length - 1, uiState.replay.frameIndex + delta),
+      );
+      render();
+      return;
+    }
+    if (action === 'replay-seek') {
+      stopReplayTimer();
+      uiState.replay.frameIndex = Number(btn.dataset.frameIndex ?? 0);
+      render();
+      return;
+    }
+    if (action === 'replay-toggle-play') {
+      if (uiState.replay.playing) {
+        stopReplayTimer();
+      } else {
+        if (uiState.replay.frameIndex >= uiState.replay.frames.length - 1) {
+          uiState.replay.frameIndex = 0;
+        }
+        startReplayTimer();
+      }
+      render();
+      return;
+    }
+    if (action === 'replay-speed') {
+      uiState.replay.speed = Number(btn.dataset.speed ?? 1);
+      if (uiState.replay.playing) startReplayTimer();
+      render();
       return;
     }
     if (action === 'select-project') {

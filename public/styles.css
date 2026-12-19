@@ -689,3 +689,56 @@ body {
   max-height: 240px;
   overflow-y: auto;
 }
+
+/* P2 Drill Scenario Runner & Replay Bar */
+.replay-bar {
+  background: linear-gradient(135deg, rgba(79, 70, 229, 0.22) 0%, rgba(15, 23, 42, 0.95) 60%);
+  border: 1px solid rgba(129, 140, 248, 0.6);
+  border-radius: 14px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.replay-bar-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+.replay-banner-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; }
+.replay-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(129, 140, 248, 0.25);
+  color: #c7d2fe;
+  border: 1px solid rgba(129, 140, 248, 0.55);
+}
+.replay-scenarios { display: flex; gap: 8px; flex-wrap: wrap; }
+.replay-controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.replay-slider { flex: 1; min-width: 180px; accent-color: #818cf8; }
+.replay-dots { display: flex; gap: 6px; flex-wrap: wrap; }
+.replay-dot {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel-elev);
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+.replay-dot.is-alert { border-color: rgba(251, 191, 36, 0.65); color: #fde68a; }
+.replay-dot.is-current {
+  background: #6366f1;
+  border-color: #a5b4fc;
+  color: #fff;
+  font-weight: 700;
+}
+.replay-frame-caption {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  background: rgba(9, 14, 28, 0.72);
+  padding: 8px 12px;
+  border-radius: 8px;
+}

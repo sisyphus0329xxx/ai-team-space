@@ -3,6 +3,12 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getEventSchemaDescriptor } from '../shared/eventSchema.js';
+import {
+  buildDrillScenario,
+  buildLiveReplayFrames,
+  DRILL_SCENARIOS,
+  reconstructSnapshotAtFrame,
+} from '../shared/replayEngine.js';
 import { TeamSpaceStore } from './store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -254,6 +260,46 @@ export function createAppServer(options = {}) {
         const body = await readJsonBody(req);
         const result = store.grantBudgetOverride(body);
         sendJson(res, 200, { ...result, snapshot: store.getSnapshot() });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/replay/scenarios') {
+        sendJson(res, 200, {
+          scenarios: DRILL_SCENARIOS,
+          liveEventCount: store.eventBus.getAll().length,
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/replay/timeline') {
+        const frames = buildLiveReplayFrames(store.eventBus.getAll());
+        const liveSnap = store.getSnapshot();
+        sendJson(res, 200, {
+          source: 'live',
+          isolated: true,
+          frames,
+          finalSnapshot: reconstructSnapshotAtFrame(frames, frames.length - 1, {
+            baseTasks: liveSnap.tasks,
+            baseHandoffs: liveSnap.handoffs,
+            baseDigest: liveSnap.digest,
+            baseRoutines: liveSnap.routines,
+            baseNotionInbox: liveSnap.notionInbox,
+          }),
+        });
+        return;
+      }
+
+      const drillMatch = pathname.match(/^\/api\/replay\/drill\/([^/]+)$/);
+      if (method === 'POST' && drillMatch) {
+        const drill = buildDrillScenario(drillMatch[1], store.nowFn());
+        const finalSnapshot = reconstructSnapshotAtFrame(
+          drill.frames,
+          drill.frames.length - 1,
+        );
+        sendJson(res, 200, {
+          ...drill,
+          finalSnapshot,
+        });
         return;
       }
 
