@@ -198,7 +198,94 @@ export class TeamSpaceStore {
     return this.eventBus.query(filters);
   }
 
+  queryApprovals(filters = {}) {
+    let items = [...this.approvals];
+    if (filters.status && filters.status !== 'ALL') {
+      if (filters.status === 'HISTORY') {
+        items = items.filter((a) => a.status !== 'PENDING');
+      } else {
+        items = items.filter((a) => a.status === filters.status);
+      }
+    }
+    if (filters.category && filters.category !== 'ALL') {
+      items = items.filter((a) => a.category === filters.category);
+    }
+    if (filters.requesterId) {
+      items = items.filter((a) => a.requesterId === filters.requesterId);
+    }
+    if (filters.projectId && filters.projectId !== 'ALL') {
+      items = items.filter((a) => (a.projectId ?? DEFAULT_PROJECT_ID) === filters.projectId);
+    }
+    return items.sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  createApproval(input) {
+    const validCategories = new Set(['MONEY', 'PUBLISH', 'DELETE', 'AUTH', 'FREE_PII']);
+    const category = String(input.category ?? '').toUpperCase();
+    if (!validCategories.has(category)) {
+      const err = new Error(`Invalid hard-gate approval category: ${category}`);
+      err.statusCode = 400;
+      throw err;
+    }
+    const requesterId = String(input.requesterId ?? '');
+    if (!VALID_MEMBER_IDS.has(requesterId)) {
+      const err = new Error(`Invalid requesterId: ${requesterId}`);
+      err.statusCode = 400;
+      throw err;
+    }
+    const now = this.nowFn();
+    const id = input.id || `apr-${now}-${Math.random().toString(36).slice(2, 6)}`;
+    const projectId = input.projectId ?? DEFAULT_PROJECT_ID;
+    const item = {
+      id,
+      title: String(input.title ?? '').trim() || '未命名硬闸门审批',
+      category,
+      riskLevel: category === 'MONEY' || category === 'DELETE' ? 'CRITICAL' : 'HIGH',
+      requesterId,
+      projectId,
+      taskId: input.taskId ? String(input.taskId) : `T-${now}`,
+      summary: String(input.summary ?? '').trim() || '触发硬闸门审批条件，需用户拍板',
+      irreversibleImpact: String(input.irreversibleImpact ?? '对外或资金操作不可撤回'),
+      rollbackPoint: String(input.rollbackPoint ?? '操作前保持冻结'),
+      evidenceRef: String(input.evidenceRef ?? '待核验'),
+      status: 'PENDING',
+      createdAt: now,
+    };
+    this.approvals.unshift(item);
+
+    this.eventBus.publish(
+      createTeamEvent({
+        event_id: `evt-apr-req-${id}`,
+        idempotency_key: `approval-request:${id}`,
+        ts: now,
+        type: 'approval.requested',
+        channel: 'approval_gate',
+        actor_id: requesterId,
+        member_id: requesterId,
+        project_id: projectId,
+        task_id: item.taskId,
+        source_ref: `approval_gate:${id}`,
+        summary: `触发 ${category} 硬闸门审批：${item.title}`,
+        payload: {
+          approval_id: id,
+          category,
+          status: 'WAITING_APPROVAL',
+        },
+      }),
+    );
+
+    this.persist();
+    this.notify();
+    return item;
+  }
+
   resolveApproval(approvalId, decision, note = '') {
+    const validDecisions = new Set(['APPROVED', 'REJECTED', 'CHANGES_REQUESTED']);
+    if (!validDecisions.has(decision)) {
+      const err = new Error(`Invalid approval decision: ${decision}`);
+      err.statusCode = 400;
+      throw err;
+    }
     const item = this.approvals.find((a) => a.id === approvalId);
     if (!item) {
       const err = new Error(`Approval not found: ${approvalId}`);
@@ -210,17 +297,35 @@ export class TeamSpaceStore {
       err.statusCode = 409;
       throw err;
     }
+    if (decision === 'CHANGES_REQUESTED' && !String(note).trim()) {
+      const err = new Error('打回修改（CHANGES_REQUESTED）必须填写修改意见 note');
+      err.statusCode = 400;
+      throw err;
+    }
     const now = this.nowFn();
     item.status = decision;
     item.resolvedAt = now;
     item.resolvedBy = 'user';
-    item.resolutionNote = note;
+    item.resolutionNote = String(note ?? '').trim();
 
     const task = this.tasks.find((t) => t.id === item.taskId);
     if (task) {
       task.status = decision === 'APPROVED' ? 'IN_PROGRESS' : 'WAITING_APPROVAL';
       task.updatedAt = now;
     }
+
+    const nextAgentStatus =
+      decision === 'APPROVED'
+        ? 'WORKING'
+        : decision === 'CHANGES_REQUESTED'
+          ? 'NEEDS_YOU'
+          : 'IDLE';
+    const decisionText =
+      decision === 'APPROVED'
+        ? '已批准放行'
+        : decision === 'CHANGES_REQUESTED'
+          ? '已打回修改'
+          : '已拒绝拦截';
 
     this.eventBus.publish(
       createTeamEvent({
@@ -234,15 +339,12 @@ export class TeamSpaceStore {
         project_id: item.projectId ?? DEFAULT_PROJECT_ID,
         task_id: item.taskId,
         source_ref: `approval_gate:${approvalId}`,
-        summary:
-          decision === 'APPROVED'
-            ? `审批已通过：${item.title}`
-            : `审批已拒绝：${item.title}${note ? `（${note}）` : ''}`,
+        summary: `审批${decisionText}：${item.title}${item.resolutionNote ? `（${item.resolutionNote}）` : ''}`,
         payload: {
           approval_id: approvalId,
           decision,
-          note,
-          status: decision === 'APPROVED' ? 'WORKING' : 'IDLE',
+          note: item.resolutionNote,
+          status: nextAgentStatus,
         },
       }),
     );
@@ -250,6 +352,24 @@ export class TeamSpaceStore {
     this.persist();
     this.notify();
     return item;
+  }
+
+  batchResolveApprovals(ids, decision, note = '') {
+    if (!Array.isArray(ids) || ids.length === 0) {
+      const err = new Error('ids must be a non-empty array');
+      err.statusCode = 400;
+      throw err;
+    }
+    const results = [];
+    for (const id of ids) {
+      try {
+        const approval = this.resolveApproval(id, decision, note);
+        results.push({ id, ok: true, status: approval.status });
+      } catch (err) {
+        results.push({ id, ok: false, error: err.message, statusCode: err.statusCode ?? 400 });
+      }
+    }
+    return results;
   }
 
   submitNotionInbox(input) {

@@ -1,5 +1,6 @@
 import { escapeHtml, renderIsometricOffice, renderMemberInspector } from './components/office.js';
 import { renderTeamInternalPanel } from './components/internalPanel.js';
+import { renderApprovalDrawer } from './components/approvalDrawer.js';
 
 const uiState = {
   snapshot: null,
@@ -8,6 +9,15 @@ const uiState = {
   sseConnected: false,
   error: null,
   internalFeedback: null,
+  approvalDrawer: {
+    open: false,
+    tab: 'PENDING',
+    category: 'ALL',
+    focusId: null,
+    selectedIds: new Set(),
+    notes: {},
+    feedback: null,
+  },
 };
 
 const rootEl = document.getElementById('app');
@@ -48,8 +58,8 @@ function renderPrimaryColumns(snapshot) {
           <strong>${escapeHtml(a.title)}</strong>
           <p>${escapeHtml(a.summary)}</p>
           <div class="btn-row">
-            <button type="button" class="btn-approve" data-action="resolve-approval" data-approval-id="${escapeHtml(a.id)}" data-decision="APPROVED">批准放行</button>
-            <button type="button" class="btn-reject" data-action="resolve-approval" data-approval-id="${escapeHtml(a.id)}" data-decision="REJECTED">拒绝拦截</button>
+            <button type="button" class="btn-primary" data-action="open-approval-drawer" data-approval-id="${escapeHtml(a.id)}">进抽屉处置</button>
+            <button type="button" class="btn-approve" data-action="resolve-approval" data-approval-id="${escapeHtml(a.id)}" data-decision="APPROVED">快速批准</button>
           </div>
         </div>
       `,
@@ -91,7 +101,10 @@ function renderPrimaryColumns(snapshot) {
   return `
     <section class="primary-columns" aria-label="核心状态三栏">
       <div class="col-card">
-        <h3>需要拍板（${pendingApprovals.length}）</h3>
+        <div class="col-head-row">
+          <h3>需要拍板（${pendingApprovals.length}）</h3>
+          <button type="button" class="btn-xs" data-action="open-approval-drawer">集中抽屉</button>
+        </div>
         ${approvalsHtml}
       </div>
       <div class="col-card">
@@ -115,14 +128,21 @@ function render() {
 
   const snap = uiState.snapshot;
   const selectedMember = snap.members.find((m) => m.profile.id === uiState.selectedMemberId) ?? null;
+  const pendingCount = snap.approvals.filter((a) => a.status === 'PENDING').length;
 
   rootEl.innerHTML = `
     <header class="top-bar">
       <div class="brand-block">
         <h1>AI 团队空间</h1>
-        <span class="subtitle">等距像素办公室 · 实时事件同步 · 五模块硬闸门</span>
+        <span class="subtitle">等距像素办公室 · 统一事件总线 · 分层 STALE · 集中审批抽屉</span>
       </div>
       <div class="top-bar-actions">
+        <button type="button"
+          class="btn-approval-trigger ${pendingCount > 0 ? 'has-pending' : ''}"
+          data-action="open-approval-drawer">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          审批队列（${pendingCount}）
+        </button>
         <span class="conn-pill ${uiState.sseConnected ? 'online' : 'offline'}">
           ${uiState.sseConnected ? 'SSE 实时流已连接' : '轮询同步中'}
         </span>
@@ -134,17 +154,93 @@ function render() {
     ${renderMemberInspector(selectedMember)}
     ${renderPrimaryColumns(snap)}
     ${renderTeamInternalPanel(snap, uiState.internalExpanded, uiState.internalFeedback)}
+    ${renderApprovalDrawer(snap, uiState.approvalDrawer)}
   `;
 }
 
+rootEl?.addEventListener('input', (event) => {
+  const input = event.target.closest('[data-approval-note]');
+  if (input) {
+    uiState.approvalDrawer.notes[input.dataset.approvalNote] = input.value;
+  }
+});
+
 rootEl?.addEventListener('click', async (event) => {
-  const btn = event.target.closest('[data-action]');
+  const target = event.target;
+  if (target.closest('[data-stop-propagation="true"]') && target.dataset.action === 'close-approval-drawer' && !target.classList.contains('icon-btn')) {
+    return;
+  }
+  const btn = target.closest('[data-action]');
   if (!btn) return;
+  if (btn.classList.contains('drawer-backdrop') && target !== btn) return;
   const action = btn.dataset.action;
 
   try {
     if (action === 'refresh') {
       await refreshState();
+      return;
+    }
+    if (action === 'open-approval-drawer') {
+      uiState.approvalDrawer.open = true;
+      uiState.approvalDrawer.tab = 'PENDING';
+      uiState.approvalDrawer.focusId = btn.dataset.approvalId ?? null;
+      uiState.approvalDrawer.feedback = null;
+      render();
+      return;
+    }
+    if (action === 'close-approval-drawer') {
+      uiState.approvalDrawer.open = false;
+      render();
+      return;
+    }
+    if (action === 'drawer-tab') {
+      uiState.approvalDrawer.tab = btn.dataset.tab;
+      render();
+      return;
+    }
+    if (action === 'drawer-filter-category') {
+      uiState.approvalDrawer.category = btn.dataset.category;
+      render();
+      return;
+    }
+    if (action === 'drawer-toggle-select') {
+      const id = btn.dataset.approvalId;
+      if (uiState.approvalDrawer.selectedIds.has(id)) {
+        uiState.approvalDrawer.selectedIds.delete(id);
+      } else {
+        uiState.approvalDrawer.selectedIds.add(id);
+      }
+      render();
+      return;
+    }
+    if (action === 'drawer-resolve') {
+      const id = btn.dataset.approvalId;
+      const decision = btn.dataset.decision;
+      const note = uiState.approvalDrawer.notes[id] ?? '';
+      const data = await apiJson(`/api/approvals/${encodeURIComponent(id)}/resolve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision, note }),
+      });
+      uiState.snapshot = data.snapshot;
+      uiState.approvalDrawer.selectedIds.delete(id);
+      uiState.approvalDrawer.feedback = `已处置 ${id} → ${decision}`;
+      render();
+      return;
+    }
+    if (action === 'drawer-batch-resolve') {
+      const ids = [...uiState.approvalDrawer.selectedIds];
+      const decision = btn.dataset.decision;
+      const data = await apiJson('/api/approvals/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids, decision }),
+      });
+      uiState.snapshot = data.snapshot;
+      uiState.approvalDrawer.selectedIds.clear();
+      const okCount = data.results.filter((r) => r.ok).length;
+      uiState.approvalDrawer.feedback = `批量处置完成：${okCount}/${ids.length} 条 → ${decision}`;
+      render();
       return;
     }
     if (action === 'select-member') {
@@ -219,7 +315,9 @@ rootEl?.addEventListener('click', async (event) => {
       render();
     }
   } catch (err) {
-    if (action === 'commit-inbox' || action === 'promote-routine') {
+    if (action.startsWith('drawer-')) {
+      uiState.approvalDrawer.feedback = `处置拦截：${err.message}`;
+    } else if (action === 'commit-inbox' || action === 'promote-routine') {
       uiState.internalFeedback = err.message;
     } else {
       uiState.error = err.message;
@@ -228,8 +326,18 @@ rootEl?.addEventListener('click', async (event) => {
   }
 });
 
-// Connect SSE stream + periodic STALE wall-clock refresh
 if (typeof window !== 'undefined') {
+  window.addEventListener('keydown', (e) => {
+    if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
+    if (e.key === 'a' || e.key === 'A') {
+      uiState.approvalDrawer.open = !uiState.approvalDrawer.open;
+      render();
+    } else if (e.key === 'Escape' && uiState.approvalDrawer.open) {
+      uiState.approvalDrawer.open = false;
+      render();
+    }
+  });
+
   void refreshState();
   const es = new EventSource('/api/stream');
   es.onopen = () => {
@@ -242,7 +350,7 @@ if (typeof window !== 'undefined') {
       uiState.error = null;
       render();
     } catch {
-      // ignore non-JSON keepalive
+      // ignore heartbeat frames
     }
   };
   es.onerror = () => {

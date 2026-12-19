@@ -151,10 +151,42 @@ export function createAppServer(options = {}) {
         return;
       }
 
+      if (method === 'GET' && pathname === '/api/approvals') {
+        const items = store.queryApprovals({
+          status: url.searchParams.get('status') || undefined,
+          category: url.searchParams.get('category') || undefined,
+          requesterId: url.searchParams.get('requesterId') || undefined,
+          projectId: url.searchParams.get('projectId') || undefined,
+        });
+        sendJson(res, 200, {
+          pendingCount: store.queryApprovals({ status: 'PENDING' }).length,
+          approvals: items,
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/approvals') {
+        const body = await readJsonBody(req);
+        const approval = store.createApproval(body);
+        sendJson(res, 201, { approval, snapshot: store.getSnapshot() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/approvals/batch') {
+        const body = await readJsonBody(req);
+        const results = store.batchResolveApprovals(
+          body.ids,
+          String(body.decision ?? 'APPROVED'),
+          body.note ? String(body.note) : '',
+        );
+        sendJson(res, 200, { results, snapshot: store.getSnapshot() });
+        return;
+      }
+
       const approvalMatch = pathname.match(/^\/api\/approvals\/([^/]+)\/resolve$/);
       if (method === 'POST' && approvalMatch) {
         const body = await readJsonBody(req);
-        const decision = body.decision === 'REJECTED' ? 'REJECTED' : 'APPROVED';
+        const decision = String(body.decision ?? 'APPROVED');
         const approval = store.resolveApproval(
           approvalMatch[1],
           decision,
