@@ -4,6 +4,7 @@ import { renderApprovalDrawer } from './components/approvalDrawer.js';
 import { renderBudgetBar } from './components/budgetBar.js';
 import { renderProjectFilterBar, renderRetroModal } from './components/retroModal.js';
 import { renderReplayBar } from './components/replayBar.js';
+import { renderMcpConnectorModal } from './components/mcpConnectorModal.js';
 import { filterSnapshotByProject } from '/shared/retrospective.js';
 import { reconstructSnapshotAtFrame } from '/shared/replayEngine.js';
 
@@ -30,6 +31,19 @@ const uiState = {
     open: false,
     data: null,
     copied: false,
+  },
+  mcpModal: {
+    open: false,
+    loading: false,
+    data: null,
+    selectedMemberId: 'claude',
+    platform: 'claude',
+    customEndpoint: '',
+    revealedByMember: {},
+    copiedKey: null,
+    testRunning: false,
+    testResult: null,
+    feedback: null,
   },
   replay: {
     active: false,
@@ -199,6 +213,11 @@ function render() {
       </div>
       <div class="top-bar-actions">
         <button type="button"
+          class="btn-secondary"
+          data-action="open-mcp-modal">
+          🔌 MCP 接入
+        </button>
+        <button type="button"
           class="btn-secondary ${uiState.replay.active ? 'btn-primary' : ''}"
           data-action="toggle-replay-mode">
           🎬 ${uiState.replay.active ? '退出回放' : '演练回放'}
@@ -225,9 +244,10 @@ function render() {
     })}
     ${renderMemberInspector(selectedMember)}
     ${renderPrimaryColumns(snap)}
-    ${renderTeamInternalPanel(snap, uiState.internalExpanded, uiState.internalFeedback)}
+    ${renderTeamInternalPanel(snap, uiState.internalExpanded, uiState.internalFeedback, uiState.mcpModal.data)}
     ${renderApprovalDrawer(snap, uiState.approvalDrawer)}
     ${renderRetroModal(uiState.retroModal)}
+    ${renderMcpConnectorModal(uiState.mcpModal)}
   `;
 }
 
@@ -235,6 +255,21 @@ rootEl?.addEventListener('input', (event) => {
   const input = event.target.closest('[data-approval-note]');
   if (input) {
     uiState.approvalDrawer.notes[input.dataset.approvalNote] = input.value;
+    return;
+  }
+  const mcpUrlInput = event.target.closest('[data-mcp-endpoint-input]');
+  if (mcpUrlInput) {
+    const start = mcpUrlInput.selectionStart;
+    const end = mcpUrlInput.selectionEnd;
+    uiState.mcpModal.customEndpoint = mcpUrlInput.value;
+    render();
+    const restored = rootEl.querySelector('[data-mcp-endpoint-input]');
+    if (restored) {
+      restored.focus();
+      if (typeof start === 'number' && typeof end === 'number') {
+        restored.setSelectionRange(start, end);
+      }
+    }
     return;
   }
   const slider = event.target.closest('[data-replay-slider]');
@@ -249,7 +284,9 @@ rootEl?.addEventListener('click', async (event) => {
   const target = event.target;
   if (
     target.closest('[data-stop-propagation="true"]') &&
-    (target.dataset.action === 'close-approval-drawer' || target.dataset.action === 'close-retro-modal') &&
+    (target.dataset.action === 'close-approval-drawer' ||
+      target.dataset.action === 'close-retro-modal' ||
+      target.dataset.action === 'close-mcp-modal') &&
     !target.classList.contains('icon-btn')
   ) {
     return;
@@ -539,6 +576,178 @@ rootEl?.addEventListener('click', async (event) => {
       render();
       return;
     }
+    if (action === 'open-mcp-modal') {
+      uiState.mcpModal.open = true;
+      uiState.mcpModal.feedback = null;
+      uiState.mcpModal.testResult = null;
+      render();
+      uiState.mcpModal.data = await apiJson('/api/mcp/connectors');
+      if (!uiState.mcpModal.customEndpoint) {
+        uiState.mcpModal.customEndpoint = uiState.mcpModal.data.endpointUrl || `${window.location.origin}/mcp`;
+      }
+      render();
+      return;
+    }
+    if (action === 'close-mcp-modal') {
+      uiState.mcpModal.open = false;
+      render();
+      return;
+    }
+    if (action === 'mcp-select-member') {
+      uiState.mcpModal.selectedMemberId = btn.dataset.memberId;
+      uiState.mcpModal.testResult = null;
+      uiState.mcpModal.feedback = null;
+      render();
+      return;
+    }
+    if (action === 'mcp-select-platform') {
+      uiState.mcpModal.platform = btn.dataset.platform;
+      render();
+      return;
+    }
+    if (action === 'mcp-reveal-token') {
+      const memberId = btn.dataset.memberId;
+      const revealed = await apiJson(`/api/mcp/connectors/${encodeURIComponent(memberId)}/reveal`, {
+        method: 'POST',
+      });
+      uiState.mcpModal.revealedByMember[memberId] = revealed;
+      uiState.mcpModal.feedback = `已加载 ${revealed.name} 专属 Bearer Token。`;
+      render();
+      return;
+    }
+    if (action === 'mcp-rotate-token') {
+      const memberId = btn.dataset.memberId;
+      const rotated = await apiJson(`/api/mcp/connectors/${encodeURIComponent(memberId)}/rotate`, {
+        method: 'POST',
+      });
+      uiState.mcpModal.revealedByMember[memberId] = rotated;
+      uiState.mcpModal.data = await apiJson('/api/mcp/connectors');
+      uiState.mcpModal.testResult = null;
+      uiState.mcpModal.feedback = `已轮换 ${rotated.name} 的 Bearer Token，旧 Token 与旧会话已立即失效。`;
+      render();
+      return;
+    }
+    if (action === 'mcp-copy-text') {
+      const value = btn.dataset.copyValue ?? '';
+      if (navigator.clipboard && value) {
+        await navigator.clipboard.writeText(value);
+      }
+      uiState.mcpModal.copiedKey = btn.dataset.copyKey ?? 'copied';
+      render();
+      window.setTimeout(() => {
+        if (uiState.mcpModal.copiedKey === (btn.dataset.copyKey ?? 'copied')) {
+          uiState.mcpModal.copiedKey = null;
+          render();
+        }
+      }, 2000);
+      return;
+    }
+    if (action === 'mcp-run-self-test') {
+      const memberId = btn.dataset.memberId;
+      uiState.mcpModal.testRunning = true;
+      uiState.mcpModal.testResult = null;
+      uiState.mcpModal.feedback = null;
+      render();
+      const startedAt = performance.now();
+      let sessionId = null;
+      try {
+        let revealed = uiState.mcpModal.revealedByMember[memberId];
+        if (!revealed) {
+          revealed = await apiJson(`/api/mcp/connectors/${encodeURIComponent(memberId)}/reveal`, {
+            method: 'POST',
+          });
+          uiState.mcpModal.revealedByMember[memberId] = revealed;
+        }
+        const authHeaders = {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          Authorization: `Bearer ${revealed.token}`,
+        };
+
+        const initRes = await fetch('/mcp', {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: {
+              protocolVersion: '2025-06-18',
+              capabilities: {},
+              clientInfo: { name: 'browser-self-test', version: '1.0.0' },
+            },
+          }),
+        });
+        const initBody = await initRes.json();
+        if (!initRes.ok || initBody.error) {
+          throw new Error(initBody.error?.message ?? `initialize HTTP ${initRes.status}`);
+        }
+        sessionId = initRes.headers.get('mcp-session-id');
+        const sessionHeaders = {
+          ...authHeaders,
+          ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
+        };
+
+        const notifRes = await fetch('/mcp', {
+          method: 'POST',
+          headers: sessionHeaders,
+          body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+        });
+        if (notifRes.status !== 202) {
+          throw new Error(`notifications/initialized expected 202, got ${notifRes.status}`);
+        }
+
+        const listRes = await fetch('/mcp', {
+          method: 'POST',
+          headers: sessionHeaders,
+          body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+        });
+        const listBody = await listRes.json();
+        const tools = (listBody.result?.tools ?? []).map((t) => t.name);
+
+        const stateRes = await fetch('/mcp', {
+          method: 'POST',
+          headers: sessionHeaders,
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 3,
+            method: 'tools/call',
+            params: { name: 'get_state', arguments: { includeEvents: false } },
+          }),
+        });
+        const stateBody = await stateRes.json();
+        if (stateBody.result?.isError) {
+          throw new Error(stateBody.result.content?.[0]?.text ?? 'get_state failed');
+        }
+        const memberCount = stateBody.result?.structuredContent?.members?.length ?? 0;
+
+        if (sessionId) {
+          await fetch('/mcp', {
+            method: 'DELETE',
+            headers: {
+              Authorization: `Bearer ${revealed.token}`,
+              'Mcp-Session-Id': sessionId,
+            },
+          });
+        }
+
+        uiState.mcpModal.testResult = {
+          ok: true,
+          protocolVersion: initBody.result?.protocolVersion ?? '2025-06-18',
+          sessionId: sessionId ?? 'stateless',
+          tools,
+          memberCount,
+          latencyMs: Math.round(performance.now() - startedAt),
+        };
+        uiState.mcpModal.data = await apiJson('/api/mcp/connectors');
+      } catch (testErr) {
+        uiState.mcpModal.testResult = { ok: false, error: testErr.message };
+      } finally {
+        uiState.mcpModal.testRunning = false;
+        render();
+      }
+      return;
+    }
     if (action === 'promote-routine') {
       const data = await apiJson(`/api/routines/${encodeURIComponent(btn.dataset.routineId)}/promote`, {
         method: 'POST',
@@ -550,6 +759,8 @@ rootEl?.addEventListener('click', async (event) => {
   } catch (err) {
     if (action.startsWith('drawer-')) {
       uiState.approvalDrawer.feedback = `处置拦截：${err.message}`;
+    } else if (action.startsWith('mcp-') || action === 'open-mcp-modal') {
+      uiState.mcpModal.feedback = `MCP 操作失败：${err.message}`;
     } else if (action === 'commit-inbox' || action === 'promote-routine') {
       uiState.internalFeedback = err.message;
     } else {
@@ -565,8 +776,9 @@ if (typeof window !== 'undefined') {
     if (e.key === 'a' || e.key === 'A') {
       uiState.approvalDrawer.open = !uiState.approvalDrawer.open;
       render();
-    } else if (e.key === 'Escape' && uiState.approvalDrawer.open) {
+    } else if (e.key === 'Escape' && (uiState.approvalDrawer.open || uiState.mcpModal.open)) {
       uiState.approvalDrawer.open = false;
+      uiState.mcpModal.open = false;
       render();
     }
   });

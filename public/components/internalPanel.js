@@ -1,6 +1,6 @@
 import { escapeHtml } from './office.js';
 
-export function renderTeamInternalPanel(snapshot, expanded, feedback) {
+export function renderTeamInternalPanel(snapshot, expanded, feedback, mcpSummary) {
   const handoffsHtml = snapshot.handoffs
     .map(
       (h) => `
@@ -132,6 +132,18 @@ export function renderTeamInternalPanel(snapshot, expanded, feedback) {
                 )
                 .join('')}
             </ul>
+          </div>
+          <div class="panel-card">
+            <h4>远程 MCP 服务器（Streamable HTTP · /mcp）</h4>
+            <div class="small-note">协议：<code>${escapeHtml(mcpSummary?.protocolVersion ?? '2025-06-18')}</code> · 鉴权：<code>Bearer</code> · 活跃会话：<strong>${mcpSummary?.stats?.totalActiveSessions ?? 0}</strong></div>
+            <div class="mcp-tools-mini">
+              ${['get_state', 'post_event', 'set_activity', 'request_approval', 'list_tasks']
+                .map((name) => `<span class="tag-blue">${escapeHtml(name)}</span>`)
+                .join('')}
+            </div>
+            <div class="btn-row" style="margin-top:10px;">
+              <button type="button" class="btn-primary" data-action="open-mcp-modal">打开成员网页端连接器向导</button>
+            </div>
           </div>
         </div>`
           : ''

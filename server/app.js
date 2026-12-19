@@ -10,6 +10,13 @@ import {
   reconstructSnapshotAtFrame,
 } from '../shared/replayEngine.js';
 import { TeamSpaceStore } from './store.js';
+import { McpAuthManager } from './mcpAuth.js';
+import { MCP_TOOLS } from './mcpTools.js';
+import {
+  LATEST_PROTOCOL_VERSION,
+  McpStreamableHttpHandler,
+  SUPPORTED_PROTOCOL_VERSIONS,
+} from './mcpTransport.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -59,6 +66,30 @@ export function createAppServer(options = {}) {
   const store = options.store ?? new TeamSpaceStore();
   const publicDir = options.publicDir ?? path.join(ROOT_DIR, 'public');
   const sharedDir = options.sharedDir ?? path.join(ROOT_DIR, 'shared');
+  const mcpAuth =
+    options.mcpAuth ??
+    new McpAuthManager({
+      persistPath: options.mcpTokensPath,
+      tokens: options.mcpTokens,
+      nowFn: store.nowFn,
+    });
+  const mcpHandler = new McpStreamableHttpHandler({
+    store,
+    auth: mcpAuth,
+    allowedOrigins: options.mcpAllowedOrigins,
+    nowFn: store.nowFn,
+  });
+  mcpAuth.onRevokeMember = (memberId) => mcpHandler.revokeMemberSessions(memberId);
+
+  function resolvePublicBaseUrl(req) {
+    const configured = options.mcpPublicUrl ?? process.env.MCP_PUBLIC_URL;
+    if (configured && String(configured).trim()) {
+      return String(configured).trim().replace(/\/+$/, '');
+    }
+    const proto = String(req.headers['x-forwarded-proto'] ?? 'http').split(',')[0].trim();
+    const host = String(req.headers['x-forwarded-host'] ?? req.headers.host ?? '127.0.0.1:4173');
+    return `${proto}://${host}`;
+  }
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
@@ -66,11 +97,49 @@ export function createAppServer(options = {}) {
     const method = req.method ?? 'GET';
 
     try {
+      if (pathname === '/mcp' || pathname === '/mcp/') {
+        await mcpHandler.handleRequest(req, res, url);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/.well-known/mcp.json') {
+        const baseUrl = resolvePublicBaseUrl(req);
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Access-Control-Allow-Origin': '*',
+          'Cache-Control': 'no-store',
+        });
+        res.end(
+          JSON.stringify({
+            name: 'ai-team-space-mcp',
+            version: '1.0.0',
+            transport: 'streamable-http',
+            endpoint: `${baseUrl}/mcp`,
+            protocolVersion: LATEST_PROTOCOL_VERSION,
+            supportedProtocolVersions: [...SUPPORTED_PROTOCOL_VERSIONS],
+            authentication: {
+              type: 'bearer',
+              header: 'Authorization',
+              scheme: 'Bearer',
+            },
+            tools: MCP_TOOLS.map((t) => ({ name: t.name, description: t.description })),
+          }),
+        );
+        return;
+      }
+
       if (method === 'GET' && pathname === '/api/health') {
         sendJson(res, 200, {
           ok: true,
           service: 'ai-team-space',
           eventSchemaVersion: store.eventBus.getMeta().schemaVersion,
+          mcp: {
+            endpoint: '/mcp',
+            transport: 'streamable-http',
+            protocolVersion: LATEST_PROTOCOL_VERSION,
+            toolsCount: MCP_TOOLS.length,
+            activeSessions: mcpHandler.getStats().totalActiveSessions,
+          },
         });
         return;
       }
@@ -78,6 +147,53 @@ export function createAppServer(options = {}) {
       if (method === 'GET' && pathname === '/api/state') {
         const projectId = url.searchParams.get('projectId') || undefined;
         sendJson(res, 200, store.getSnapshot(projectId ? { projectId } : undefined));
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/tasks') {
+        const result = store.queryTasks({
+          projectId: url.searchParams.get('projectId') || undefined,
+          ownerId: url.searchParams.get('ownerId') || undefined,
+          status: url.searchParams.get('status') || undefined,
+          search: url.searchParams.get('search') || undefined,
+          limit: url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : undefined,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/mcp/connectors') {
+        const endpointUrl = `${resolvePublicBaseUrl(req)}/mcp`;
+        const stats = mcpHandler.getStats();
+        sendJson(res, 200, {
+          endpointUrl,
+          transport: 'streamable-http',
+          protocolVersion: LATEST_PROTOCOL_VERSION,
+          supportedProtocolVersions: [...SUPPORTED_PROTOCOL_VERSIONS],
+          authScheme: 'Bearer',
+          tools: MCP_TOOLS.map((t) => ({
+            name: t.name,
+            title: t.title,
+            description: t.description,
+            readOnly: Boolean(t.annotations?.readOnlyHint),
+          })),
+          stats,
+          members: mcpAuth.listConnectors(endpointUrl, stats.byMember),
+        });
+        return;
+      }
+
+      const mcpRevealMatch = pathname.match(/^\/api\/mcp\/connectors\/([^/]+)\/reveal$/);
+      if (method === 'POST' && mcpRevealMatch) {
+        const endpointUrl = `${resolvePublicBaseUrl(req)}/mcp`;
+        sendJson(res, 200, mcpAuth.revealMemberConnector(mcpRevealMatch[1], endpointUrl));
+        return;
+      }
+
+      const mcpRotateMatch = pathname.match(/^\/api\/mcp\/connectors\/([^/]+)\/rotate$/);
+      if (method === 'POST' && mcpRotateMatch) {
+        const endpointUrl = `${resolvePublicBaseUrl(req)}/mcp`;
+        sendJson(res, 200, mcpAuth.rotateMemberToken(mcpRotateMatch[1], endpointUrl));
         return;
       }
 
@@ -330,5 +446,9 @@ export function createAppServer(options = {}) {
     }
   });
 
-  return { server, store };
+  server.on('close', () => {
+    mcpHandler.close();
+  });
+
+  return { server, store, mcpAuth, mcpHandler };
 }
