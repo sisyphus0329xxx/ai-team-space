@@ -8,6 +8,7 @@ export const EVENT_CHANNELS = Object.freeze([
   'notion_inbox',
   'approval_gate',
   'budget_guard',
+  'mcp_remote',
   'replay',
   'system',
 ]);
