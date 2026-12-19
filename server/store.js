@@ -1,19 +1,23 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { TEAM_ROSTER, VALID_MEMBER_IDS } from '../shared/roster.js';
+import {
+  createTeamEvent,
+  DEFAULT_PROJECT_ID,
+  normalizeLegacyActivity,
+} from '../shared/eventSchema.js';
+import { EventBus } from './eventBus.js';
 import { createInitialSeed } from './seed.js';
 
 export const STALE_THRESHOLD_MS = 60_000;
 export const MAX_DIGEST_ITEMS = 3;
-
-const VALID_RAW_STATUSES = new Set(['IDLE', 'WORKING', 'WAITING_APPROVAL', 'NEEDS_YOU', 'DONE']);
 
 export class TeamSpaceStore {
   constructor(options = {}) {
     this.persistPath = options.persistPath;
     this.nowFn = options.nowFn ?? (() => Date.now());
     this.listeners = new Set();
-    this.events = [];
+    this.eventBus = new EventBus();
     this.approvals = [];
     this.tasks = [];
     this.handoffs = [];
@@ -27,7 +31,10 @@ export class TeamSpaceStore {
     if (this.persistPath && fs.existsSync(this.persistPath)) {
       try {
         const parsed = JSON.parse(fs.readFileSync(this.persistPath, 'utf-8'));
-        this.events = parsed.events ?? [];
+        const normalizedEvents = (parsed.events ?? []).map((e) =>
+          e.schema_version === '1.0' ? e : normalizeLegacyActivity(e, this.nowFn()),
+        );
+        this.eventBus = new EventBus(normalizedEvents);
         this.approvals = parsed.approvals ?? [];
         this.tasks = parsed.tasks ?? [];
         this.handoffs = parsed.handoffs ?? [];
@@ -36,11 +43,11 @@ export class TeamSpaceStore {
         this.notionInbox = parsed.notionInbox ?? [];
         return;
       } catch {
-        // Fallback to initial seed
+        // Fallback to seed on unreadable state
       }
     }
     const seed = createInitialSeed(this.nowFn());
-    this.events = seed.events;
+    this.eventBus = new EventBus(seed.events);
     this.approvals = seed.approvals;
     this.tasks = seed.tasks;
     this.handoffs = seed.handoffs;
@@ -58,7 +65,7 @@ export class TeamSpaceStore {
       tmp,
       JSON.stringify(
         {
-          events: this.events,
+          events: this.eventBus.getAll(),
           approvals: this.approvals,
           tasks: this.tasks,
           handoffs: this.handoffs,
@@ -86,28 +93,29 @@ export class TeamSpaceStore {
     }
   }
 
+  /**
+   * Canonical v1.0 event ingestion endpoint.
+   */
+  publishEvent(rawEvent) {
+    const result = this.eventBus.publish(rawEvent);
+    if (!result.deduplicated) {
+      this.persist();
+      this.notify();
+    }
+    return result;
+  }
+
+  /**
+   * Backward-compatible setActivity adapter normalizing into canonical TeamEvent v1.0.
+   */
   setActivity(input) {
-    if (!VALID_MEMBER_IDS.has(input.memberId)) {
-      throw new Error(`Unknown memberId: ${input.memberId}`);
-    }
-    const status = input.status ?? 'WORKING';
-    if (!VALID_RAW_STATUSES.has(status)) {
-      throw new Error(`Invalid status: ${status}`);
-    }
-    const now = typeof input.timestamp === 'number' ? input.timestamp : this.nowFn();
-    const event = {
-      id: `evt-${now}-${Math.random().toString(36).slice(2, 7)}`,
-      memberId: input.memberId,
-      status,
-      summary: String(input.summary ?? '').trim() || '状态更新',
-      taskId: input.taskId || undefined,
-      source: input.source || 'captain_sync',
-      timestamp: now,
-    };
-    this.events.push(event);
-    this.persist();
-    this.notify();
-    return event;
+    const canonical = normalizeLegacyActivity(input, this.nowFn());
+    const result = this.publishEvent(canonical);
+    return result.event;
+  }
+
+  queryEvents(filters = {}) {
+    return this.eventBus.query(filters);
   }
 
   resolveApproval(approvalId, decision, note = '') {
@@ -134,18 +142,30 @@ export class TeamSpaceStore {
       task.updatedAt = now;
     }
 
-    this.events.push({
-      id: `evt-apr-${now}-${Math.random().toString(36).slice(2, 6)}`,
-      memberId: item.requesterId,
-      status: decision === 'APPROVED' ? 'WORKING' : 'IDLE',
-      summary:
-        decision === 'APPROVED'
-          ? `审批已通过：${item.title}`
-          : `审批已拒绝：${item.title}${note ? `（${note}）` : ''}`,
-      taskId: item.taskId,
-      source: 'approval_gate',
-      timestamp: now,
-    });
+    this.eventBus.publish(
+      createTeamEvent({
+        event_id: `evt-apr-${approvalId}-${now}`,
+        idempotency_key: `approval-resolve:${approvalId}:${decision}`,
+        ts: now,
+        type: 'approval.resolved',
+        channel: 'approval_gate',
+        actor_id: 'user',
+        member_id: item.requesterId,
+        project_id: item.projectId ?? DEFAULT_PROJECT_ID,
+        task_id: item.taskId,
+        source_ref: `approval_gate:${approvalId}`,
+        summary:
+          decision === 'APPROVED'
+            ? `审批已通过：${item.title}`
+            : `审批已拒绝：${item.title}${note ? `（${note}）` : ''}`,
+        payload: {
+          approval_id: approvalId,
+          decision,
+          note,
+          status: decision === 'APPROVED' ? 'WORKING' : 'IDLE',
+        },
+      }),
+    );
 
     this.persist();
     this.notify();
@@ -160,6 +180,7 @@ export class TeamSpaceStore {
     const item = {
       id: `inbox-${now}-${Math.random().toString(36).slice(2, 6)}`,
       authorId: input.authorId,
+      projectId: input.projectId ?? DEFAULT_PROJECT_ID,
       title: String(input.title ?? '').trim() || '未命名草稿',
       excerpt: String(input.excerpt ?? ''),
       targetPage: String(input.targetPage ?? 'Rain的工作空间'),
@@ -167,14 +188,19 @@ export class TeamSpaceStore {
       status: 'PENDING_MUSE',
     };
     this.notionInbox.unshift(item);
-    this.events.push({
-      id: `evt-inbox-${now}`,
-      memberId: input.authorId,
-      status: 'DONE',
-      summary: `已投递至 Notion 只读收件箱：${item.title}`,
-      source: 'notion_inbox',
-      timestamp: now,
-    });
+    this.eventBus.publish(
+      createTeamEvent({
+        ts: now,
+        type: 'inbox.submitted',
+        channel: 'notion_inbox',
+        actor_id: input.authorId,
+        member_id: input.authorId,
+        project_id: item.projectId,
+        source_ref: `notion_inbox:${item.id}`,
+        summary: `已投递至 Notion 只读收件箱：${item.title}`,
+        payload: { inbox_id: item.id, status: 'DONE' },
+      }),
+    );
     this.persist();
     this.notify();
     return item;
@@ -196,14 +222,19 @@ export class TeamSpaceStore {
     item.status = 'COMMITTED';
     item.committedBy = 'muse';
     item.committedAt = now;
-    this.events.push({
-      id: `evt-commit-${now}`,
-      memberId: 'muse',
-      status: 'WORKING',
-      summary: `Muse 单点写入 Notion：${item.title}（署名归因：${item.authorId}）`,
-      source: 'notion_inbox',
-      timestamp: now,
-    });
+    this.eventBus.publish(
+      createTeamEvent({
+        ts: now,
+        type: 'inbox.committed',
+        channel: 'notion_inbox',
+        actor_id: 'muse',
+        member_id: 'muse',
+        project_id: item.projectId ?? DEFAULT_PROJECT_ID,
+        source_ref: `notion_inbox:${item.id}`,
+        summary: `Muse 单点写入 Notion：${item.title}（署名归因：${item.authorId}）`,
+        payload: { inbox_id: item.id, author_id: item.authorId, status: 'WORKING' },
+      }),
+    );
     this.persist();
     this.notify();
     return item;
@@ -223,7 +254,21 @@ export class TeamSpaceStore {
       err.statusCode = 400;
       throw err;
     }
+    const now = this.nowFn();
     routine.promoted = true;
+    this.eventBus.publish(
+      createTeamEvent({
+        ts: now,
+        type: 'routine.promoted',
+        channel: 'captain_sync',
+        actor_id: 'muse',
+        member_id: 'muse',
+        project_id: DEFAULT_PROJECT_ID,
+        source_ref: `routine:${routine.id}`,
+        summary: `Routine 晋升固化：${routine.name} (${routine.version})`,
+        payload: { routine_id: routine.id, version: routine.version, status: 'WORKING' },
+      }),
+    );
     this.persist();
     this.notify();
     return routine;
@@ -231,20 +276,23 @@ export class TeamSpaceStore {
 
   getSnapshot(atTime) {
     const now = atTime ?? this.nowFn();
+    const allEvents = this.eventBus.getAll();
     const latestByMember = new Map();
-    for (const evt of this.events) {
-      const prev = latestByMember.get(evt.memberId);
-      if (!prev || evt.timestamp >= prev.timestamp) {
-        latestByMember.set(evt.memberId, evt);
+
+    for (const evt of allEvents) {
+      if (!evt.member_id) continue;
+      const prev = latestByMember.get(evt.member_id);
+      if (!prev || evt.ts >= prev.ts) {
+        latestByMember.set(evt.member_id, evt);
       }
     }
 
     const members = TEAM_ROSTER.map((profile) => {
       const last = latestByMember.get(profile.id);
-      const lastEventAt = last ? last.timestamp : now;
+      const lastEventAt = last ? last.ts : now;
       const ageMs = Math.max(0, now - lastEventAt);
       const staleAgeSec = Math.floor(ageMs / 1000);
-      const rawStatus = last ? last.status : 'IDLE';
+      const rawStatus = last?.payload?.status ?? 'IDLE';
       const isStale = ageMs > STALE_THRESHOLD_MS;
       const status = isStale ? 'STALE' : rawStatus;
       const animationActive = !isStale && status !== 'DONE';
@@ -254,11 +302,14 @@ export class TeamSpaceStore {
         status,
         rawStatus,
         summary: last ? last.summary : '等待真实事件接入',
-        currentTaskId: last?.taskId ?? null,
+        currentTaskId: last?.task_id ?? null,
+        currentProjectId: last?.project_id ?? DEFAULT_PROJECT_ID,
+        lastEventId: last?.event_id ?? null,
+        lastEventType: last?.type ?? null,
         lastEventAt,
-        lastEventSource: last?.source ?? 'system',
+        lastEventSource: last?.channel ?? 'system',
         lastEventNote: last
-          ? `${last.source} @ ${new Date(last.timestamp).toISOString()}`
+          ? `[v${last.schema_version}] ${last.type} via ${last.channel} (${last.source_ref})`
           : '暂无事件',
         staleAgeSec,
         isStale,
@@ -282,6 +333,7 @@ export class TeamSpaceStore {
     return {
       serverTime: now,
       staleThresholdSec: STALE_THRESHOLD_MS / 1000,
+      eventBusMeta: this.eventBus.getMeta(),
       members,
       approvals: [...this.approvals],
       tasks: [...this.tasks],
@@ -289,7 +341,7 @@ export class TeamSpaceStore {
       digest: this.digest.slice(0, MAX_DIGEST_ITEMS),
       routines: [...this.routines],
       notionInbox: [...this.notionInbox],
-      recentEvents: [...this.events].slice(-50).reverse(),
+      recentEvents: this.eventBus.query({ limit: 50 }),
       widget,
     };
   }

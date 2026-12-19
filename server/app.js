@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getEventSchemaDescriptor } from '../shared/eventSchema.js';
 import { TeamSpaceStore } from './store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -60,7 +61,11 @@ export function createAppServer(options = {}) {
 
     try {
       if (method === 'GET' && pathname === '/api/health') {
-        sendJson(res, 200, { ok: true, service: 'ai-team-space' });
+        sendJson(res, 200, {
+          ok: true,
+          service: 'ai-team-space',
+          eventSchemaVersion: store.eventBus.getMeta().schemaVersion,
+        });
         return;
       }
 
@@ -71,6 +76,26 @@ export function createAppServer(options = {}) {
 
       if (method === 'GET' && pathname === '/api/widget') {
         sendJson(res, 200, store.getSnapshot().widget);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/events/schema') {
+        sendJson(res, 200, getEventSchemaDescriptor());
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/events') {
+        const events = store.queryEvents({
+          type: url.searchParams.get('type') || undefined,
+          channel: url.searchParams.get('channel') || undefined,
+          memberId: url.searchParams.get('memberId') || undefined,
+          projectId: url.searchParams.get('projectId') || undefined,
+          limit: url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : undefined,
+        });
+        sendJson(res, 200, {
+          meta: store.eventBus.getMeta(),
+          events,
+        });
         return;
       }
 
@@ -94,16 +119,23 @@ export function createAppServer(options = {}) {
         return;
       }
 
-      if (method === 'POST' && (pathname === '/api/activity' || pathname === '/api/events')) {
+      // Canonical TeamEvent v1.0 publish endpoint
+      if (method === 'POST' && pathname === '/api/events') {
         const body = await readJsonBody(req);
-        const event = store.setActivity({
-          memberId: String(body.memberId ?? ''),
-          status: String(body.status ?? 'WORKING'),
-          summary: String(body.summary ?? ''),
-          taskId: body.taskId ? String(body.taskId) : undefined,
-          source: body.source ? String(body.source) : 'captain_sync',
-          timestamp: typeof body.timestamp === 'number' ? body.timestamp : undefined,
+        const result = store.publishEvent(body);
+        sendJson(res, result.deduplicated ? 200 : 201, {
+          accepted: result.accepted,
+          deduplicated: result.deduplicated,
+          event: result.event,
+          snapshot: store.getSnapshot(),
         });
+        return;
+      }
+
+      // Legacy setActivity adapter endpoint
+      if (method === 'POST' && pathname === '/api/activity') {
+        const body = await readJsonBody(req);
+        const event = store.setActivity(body);
         sendJson(res, 201, { event, snapshot: store.getSnapshot() });
         return;
       }
@@ -125,6 +157,7 @@ export function createAppServer(options = {}) {
         const body = await readJsonBody(req);
         const item = store.submitNotionInbox({
           authorId: String(body.authorId ?? ''),
+          projectId: body.projectId ? String(body.projectId) : undefined,
           title: String(body.title ?? ''),
           excerpt: String(body.excerpt ?? ''),
           targetPage: String(body.targetPage ?? 'Rain的工作空间'),
@@ -148,12 +181,10 @@ export function createAppServer(options = {}) {
         return;
       }
 
-      // Shared ESM modules accessible by browser frontend directly
       if (method === 'GET' && pathname.startsWith('/shared/')) {
         if (serveStaticFile(res, sharedDir, pathname.slice('/shared/'.length))) return;
       }
 
-      // Static frontend files
       if (method === 'GET' && !pathname.startsWith('/api/')) {
         const target = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
         if (serveStaticFile(res, publicDir, target)) return;
@@ -162,7 +193,10 @@ export function createAppServer(options = {}) {
 
       sendJson(res, 404, { error: 'Not Found', path: pathname });
     } catch (err) {
-      sendJson(res, err.statusCode ?? 400, { error: err.message });
+      sendJson(res, err.statusCode ?? 400, {
+        error: err.message,
+        ...(err.details ? { details: err.details } : {}),
+      });
     }
   });
 

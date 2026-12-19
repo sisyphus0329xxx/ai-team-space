@@ -115,6 +115,24 @@ export function renderTeamInternalPanel(snapshot, expanded, feedback) {
               <div class="ios-widget-footer">最近交付：${escapeHtml(snapshot.widget.latestDelivery)}</div>
             </div>
           </div>
+          <div class="panel-card">
+            <h4>统一事件总线审计流（Schema v${escapeHtml(snapshot.eventBusMeta?.schemaVersion ?? '1.0')} · 共 ${snapshot.eventBusMeta?.totalEvents ?? 0} 条 / 幂等去重 ${snapshot.eventBusMeta?.deduplicatedCount ?? 0}）</h4>
+            <ul class="compact-list">
+              ${(snapshot.recentEvents ?? [])
+                .slice(0, 6)
+                .map(
+                  (e) => `
+                <li>
+                  <span class="tag-blue">${escapeHtml(e.type)}</span>
+                  <div>
+                    <div>${escapeHtml(e.summary)}</div>
+                    <small class="mono-dim">${escapeHtml(e.channel)} · actor:${escapeHtml(e.actor_id)} · idem:${escapeHtml(e.idempotency_key)}</small>
+                  </div>
+                </li>`,
+                )
+                .join('')}
+            </ul>
+          </div>
         </div>`
           : ''
       }
