@@ -3,9 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ROSTER_MAP, TEAM_ROSTER, VALID_MEMBER_IDS } from '../shared/roster.js';
 
-const CAPTAIN_MEMBER_ID = 'muse';
-const DEFAULT_SCOPES_CAPTAIN = Object.freeze(['mcp:read', 'mcp:write', 'mcp:sync_any', 'mcp:approve_request']);
-const DEFAULT_SCOPES_MEMBER = Object.freeze(['mcp:read', 'mcp:write_self', 'mcp:approve_request']);
+export const CAPTAIN_MEMBER_ID = 'muse';
+export const DEFAULT_SCOPES_CAPTAIN = Object.freeze(['mcp:read', 'mcp:write', 'mcp:sync_any', 'mcp:approve_request']);
+export const DEFAULT_SCOPES_MEMBER = Object.freeze(['mcp:read', 'mcp:write_self', 'mcp:approve_request']);
 
 function sha256Digest(value) {
   return crypto.createHash('sha256').update(String(value), 'utf8').digest();
@@ -98,7 +98,33 @@ export function buildConnectorGuides(endpointUrl, memberId, token) {
     `  -d '${curlInitPayload}'`,
   ].join('\n');
 
+  const originUrl = (() => {
+    try {
+      return new URL(endpointUrl).origin;
+    } catch {
+      return String(endpointUrl).replace(/\/mcp\/?$/, '');
+    }
+  })();
+
   return {
+    geminiOAuth: {
+      name: `AI Team Space (${memberName})`,
+      endpointUrl,
+      authType: 'oauth2',
+      pkceMethod: 'S256',
+      protectedResourceMetadata: `${originUrl}/.well-known/oauth-protected-resource`,
+      authorizationServerMetadata: `${originUrl}/.well-known/oauth-authorization-server`,
+      registrationEndpoint: `${originUrl}/oauth/register`,
+      authorizationEndpoint: `${originUrl}/oauth/authorize`,
+      tokenEndpoint: `${originUrl}/oauth/token`,
+      revocationEndpoint: `${originUrl}/oauth/revoke`,
+      steps: [
+        `在 Gemini / 标准 MCP 客户端添加远程 MCP 服务器 URL：${endpointUrl}`,
+        '客户端将自动读取 /.well-known/oauth-protected-resource 与 /.well-known/oauth-authorization-server，通过 DCR（/oauth/register）完成动态注册。',
+        '浏览器打开 /oauth/authorize 后，选择目标成员身份并输入该成员 Bearer Token 或 MCP_OAUTH_APPROVAL_SECRET 完成授权。',
+        '客户端使用授权码 + PKCE S256 在 /oauth/token 换取短期 Access Token 与可轮换 Refresh Token，后续自动续期。',
+      ],
+    },
     claudeWeb: {
       name: `AI Team Space (${memberName})`,
       url: endpointUrl,
@@ -141,6 +167,7 @@ export class McpAuthManager {
     this.persistPath = options.persistPath ?? null;
     this.nowFn = options.nowFn ?? (() => Date.now());
     this.onRevokeMember = options.onRevokeMember ?? null;
+    this.oauthManager = options.oauthManager ?? null;
 
     this.tokensByMember = new Map();
     this.digestsByMember = new Map();
@@ -241,14 +268,26 @@ export class McpAuthManager {
     }
   }
 
-  buildPrincipal(memberId, token) {
+  attachOAuthManager(oauthManager) {
+    this.oauthManager = oauthManager ?? null;
+  }
+
+  getAllowedScopesForMember(memberId) {
+    return memberId === CAPTAIN_MEMBER_ID ? [...DEFAULT_SCOPES_CAPTAIN] : [...DEFAULT_SCOPES_MEMBER];
+  }
+
+  buildPrincipal(memberId, token, extra = {}) {
     const profile = ROSTER_MAP[memberId];
     const isCaptain = memberId === CAPTAIN_MEMBER_ID;
     return {
       memberId,
       memberName: profile?.name ?? memberId,
       role: isCaptain ? 'captain' : 'member',
-      scopes: isCaptain ? [...DEFAULT_SCOPES_CAPTAIN] : [...DEFAULT_SCOPES_MEMBER],
+      scopes: Array.isArray(extra.scopes) ? [...extra.scopes] : this.getAllowedScopesForMember(memberId),
+      authMethod: extra.authMethod ?? 'bearer',
+      ...(extra.clientId ? { clientId: extra.clientId } : {}),
+      ...(extra.grantId ? { grantId: extra.grantId } : {}),
+      ...(extra.resource ? { resource: extra.resource } : {}),
       tokenPreview: maskToken(token),
     };
   }
@@ -274,7 +313,20 @@ export class McpAuthManager {
     return this.buildPrincipal(matchedMemberId, token);
   }
 
-  authenticateRequest(req) {
+  buildWwwAuthenticate(resourceMetadataUrl, includeInvalidTokenError = true) {
+    const parts = ['realm="ai-team-space-mcp"'];
+    if (resourceMetadataUrl) {
+      parts.push(`resource_metadata="${resourceMetadataUrl}"`);
+    }
+    if (includeInvalidTokenError) {
+      parts.push('error="invalid_token"');
+    }
+    return `Bearer ${parts.join(', ')}`;
+  }
+
+  authenticateRequest(req, options = {}) {
+    const resourceMetadataUrl = options.resourceMetadataUrl ?? null;
+    const expectedResource = options.expectedResource ?? null;
     const header = req?.headers?.authorization ?? '';
     const match = typeof header === 'string' ? header.match(/^Bearer\s+(\S+)$/i) : null;
     if (!match) {
@@ -282,21 +334,46 @@ export class McpAuthManager {
         ok: false,
         statusCode: 401,
         error: 'Unauthorized: valid Authorization: Bearer <token> header required',
-        wwwAuthenticate: 'Bearer realm="ai-team-space-mcp", error="invalid_token"',
+        wwwAuthenticate: this.buildWwwAuthenticate(resourceMetadataUrl, !resourceMetadataUrl),
       };
     }
 
-    const principal = this.verifyToken(match[1]);
+    const rawToken = match[1];
+    let principal = this.verifyToken(rawToken);
+    if (!principal && this.oauthManager && typeof this.oauthManager.verifyAccessToken === 'function') {
+      principal = this.oauthManager.verifyAccessToken(rawToken, { expectedResource });
+    }
     if (!principal) {
       return {
         ok: false,
         statusCode: 401,
-        error: 'Unauthorized: invalid or revoked MCP Bearer token',
-        wwwAuthenticate: 'Bearer realm="ai-team-space-mcp", error="invalid_token"',
+        error: 'Unauthorized: invalid, expired, or revoked MCP Bearer/OAuth token',
+        wwwAuthenticate: this.buildWwwAuthenticate(resourceMetadataUrl, true),
       };
     }
 
     return { ok: true, principal };
+  }
+
+  assertToolScope(principal, toolName) {
+    if (!principal || !Array.isArray(principal.scopes)) return;
+    const scopes = new Set(principal.scopes);
+    let required = [];
+    if (toolName === 'get_state' || toolName === 'list_tasks') {
+      required = ['mcp:read'];
+    } else if (toolName === 'post_event' || toolName === 'set_activity') {
+      required = ['mcp:write', 'mcp:write_self'];
+    } else if (toolName === 'request_approval') {
+      required = ['mcp:approve_request', 'mcp:write'];
+    }
+    if (required.length > 0 && !required.some((scope) => scopes.has(scope))) {
+      const err = new Error(
+        `权限不足：当前令牌缺少调用 ${toolName} 所需的 scope（需具备其一：${required.join(' / ')}）`,
+      );
+      err.statusCode = 403;
+      err.code = 'INSUFFICIENT_SCOPE';
+      throw err;
+    }
   }
 
   assertMemberAccess(principal, targetMemberId, fieldName = 'memberId') {
