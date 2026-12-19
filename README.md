@@ -1,2 +1,31 @@
 # ai-team-space
-AI团队空间：等距像素办公室+审批一处看+用量预算+五模块。团队成员均可改，按Notion变更单流程。
+
+AI 团队空间：等距像素办公室 + 统一事件总线 + 分层 STALE 状态机 + 集中审批抽屉 + Token 预算 80/100 熔断 + 工位速读色光 + 项目筛选/今日复盘 + 演练回放 + 五模块与 iPhone 小组件。
+
+> 遵循仓内协议硬约束：**零静默安装（Node 22 原生 ESM 零外部依赖）**、**状态全部来自真实事件**、**无假进度百分比**、**STALE 超时即停动画**、**Notion 仅由队长 Muse 单点写入**。
+
+## 快速启动与测试
+
+```bash
+# 运行全部自动化测试（Node 22 内置 node:test）
+npm test
+
+# 语法检查
+npm run check
+
+# 启动本地服务（默认 http://127.0.0.1:4173）
+npm start
+```
+
+## 目录与模块映射
+
+| 模块 | 真实文件 | 说明 |
+| --- | --- | --- |
+| 底座 · 7 成员与等距办公室 | `shared/roster.js`, `public/components/office.js`, `public/components/internalPanel.js` | 7 成员像素小人、Muse 居中指挥位、主屏三栏 + 折叠「团队内部」五模块 + iPhone 小组件预览 |
+| P0-1 · 统一事件总线 Schema | `shared/eventSchema.js`, `server/eventBus.js` | `TeamEvent v1.0` 强校验、幂等去重 (`idempotency_key`)、旧 `/api/activity` 适配与 `/api/events/schema` |
+| P0-2 · 状态机分层 STALE | `shared/stateMachine.js`, `server/store.js` | 业务态与新鲜度 (`FRESH` / `STALE_L1 >60s` / `STALE_L2 >5m` / `OFFLINE >15m`) 双层解耦、迁移守卫与纯心跳恢复 |
+| P0-3 · 集中审批队列抽屉 | `public/components/approvalDrawer.js`, `server/store.js`, `server/app.js` | 顶部常驻审批队列徽章 + 侧滑抽屉（快捷键 `A`/`Esc`）、批准/打回修改/拒绝三态与批量处置 |
+| P1-1 · Token 预算熔断 80/100 | `shared/budgetGuard.js`, `public/components/budgetBar.js` | 80% 预警线降档提示、100% 硬熔断自动暂停工位并 `429` 拦截新增派活、人工提额 Override 恢复 |
+| P1-2 · 工位速读色光 | `shared/auraMap.js`, `public/components/office.js`, `public/styles.css` | 确定性色光语义环、悬停一秒速读卡、色盲友好图例与「仅高亮异常/待办」模式 |
+| P1-3 · 项目筛选 + 今日复盘 | `shared/retrospective.js`, `public/components/retroModal.js` | 多项目隔离筛选 (`AI 团队空间` / `Sisyphus AI` / `Rain 个人品牌`)、真实事件聚合复盘与 Notion Markdown 导出 |
+| P2 · 演练回放 | `shared/replayEngine.js`, `public/components/replayBar.js` | 3 套隔离演练剧本 + 逐帧时间轴/倍速/单步回放，严格隔离不污染实时状态 |
