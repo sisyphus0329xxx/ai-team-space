@@ -158,13 +158,26 @@ rootEl?.addEventListener('click', async (event) => {
       return;
     }
     if (action === 'send-heartbeat') {
+      const data = await apiJson('/api/heartbeat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          memberId: btn.dataset.memberId,
+          summary: '心跳保活确认（从 STALE 恢复为 FRESH，保持原业务态）',
+        }),
+      });
+      uiState.snapshot = data.snapshot;
+      render();
+      return;
+    }
+    if (action === 'send-working') {
       const data = await apiJson('/api/activity', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           memberId: btn.dataset.memberId,
           status: 'WORKING',
-          summary: '队长同步：收到真实心跳与任务进展事件',
+          summary: '队长同步：收到真实任务进展事件',
         }),
       });
       uiState.snapshot = data.snapshot;

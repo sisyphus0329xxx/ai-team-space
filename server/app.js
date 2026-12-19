@@ -140,6 +140,17 @@ export function createAppServer(options = {}) {
         return;
       }
 
+      // Pure liveness heartbeat preserving business status
+      if (method === 'POST' && pathname === '/api/heartbeat') {
+        const body = await readJsonBody(req);
+        const event = store.sendHeartbeat(
+          String(body.memberId ?? ''),
+          body.summary ? String(body.summary) : undefined,
+        );
+        sendJson(res, 201, { event, snapshot: store.getSnapshot() });
+        return;
+      }
+
       const approvalMatch = pathname.match(/^\/api\/approvals\/([^/]+)\/resolve$/);
       if (method === 'POST' && approvalMatch) {
         const body = await readJsonBody(req);

@@ -6,10 +6,15 @@ import {
   DEFAULT_PROJECT_ID,
   normalizeLegacyActivity,
 } from '../shared/eventSchema.js';
+import {
+  assertValidTransition,
+  projectMemberState,
+  STALE_THRESHOLDS_MS,
+} from '../shared/stateMachine.js';
 import { EventBus } from './eventBus.js';
 import { createInitialSeed } from './seed.js';
 
-export const STALE_THRESHOLD_MS = 60_000;
+export const STALE_THRESHOLD_MS = STALE_THRESHOLDS_MS.L1_SOFT;
 export const MAX_DIGEST_ITEMS = 3;
 
 export class TeamSpaceStore {
@@ -94,15 +99,90 @@ export class TeamSpaceStore {
   }
 
   /**
-   * Canonical v1.0 event ingestion endpoint.
+   * Canonical v1.0 event ingestion endpoint with FSM transition guard.
    */
   publishEvent(rawEvent) {
+    if (
+      rawEvent &&
+      rawEvent.type === 'agent.status_changed' &&
+      rawEvent.member_id &&
+      rawEvent.payload?.status
+    ) {
+      const currentSnap = this.getMemberProjection(rawEvent.member_id);
+      if (currentSnap) {
+        assertValidTransition(currentSnap.businessStatus, rawEvent.payload.status, {
+          budgetOverride: Boolean(rawEvent.payload.budget_override),
+        });
+      }
+    }
     const result = this.eventBus.publish(rawEvent);
     if (!result.deduplicated) {
       this.persist();
       this.notify();
     }
     return result;
+  }
+
+  sendHeartbeat(memberId, summary = '心跳保活确认（维持当前业务状态）') {
+    const now = this.nowFn();
+    const current = this.getMemberProjection(memberId);
+    const evt = createTeamEvent({
+      ts: now,
+      type: 'agent.heartbeat',
+      channel: 'captain_sync',
+      actor_id: 'muse',
+      member_id: memberId,
+      project_id: current?.currentProjectId ?? DEFAULT_PROJECT_ID,
+      task_id: current?.currentTaskId ?? null,
+      source_ref: `heartbeat:${memberId}:${now}`,
+      summary,
+      payload: { recovered_from: current?.freshnessTier ?? 'FRESH' },
+    });
+    return this.publishEvent(evt).event;
+  }
+
+  evaluateStaleEscalations(atTime) {
+    const now = atTime ?? this.nowFn();
+    const emitted = [];
+    for (const profile of TEAM_ROSTER) {
+      const member = this.getMemberProjection(profile.id, now);
+      if (!member.requiresEscalation) continue;
+      const idemKey = `stale-escalate:${profile.id}:${member.lastEventAt}:${member.freshnessTier}`;
+      const res = this.eventBus.publish(
+        createTeamEvent({
+          event_id: `evt-stale-${profile.id}-${member.freshnessTier}-${now}`,
+          idempotency_key: idemKey,
+          ts: now,
+          type: 'agent.stale_escalated',
+          channel: 'system',
+          actor_id: 'system',
+          member_id: profile.id,
+          project_id: member.currentProjectId,
+          task_id: member.currentTaskId,
+          source_ref: `stale_fsm:${member.freshnessTier}`,
+          summary: `${profile.name} 进入 ${member.freshnessLabel}（业务态：${member.businessStatus}，距上次事件 ${member.staleAgeSec}s）`,
+          payload: {
+            freshness_tier: member.freshnessTier,
+            business_status: member.businessStatus,
+            stale_age_sec: member.staleAgeSec,
+          },
+        }),
+        { silent: true },
+      );
+      if (!res.deduplicated) emitted.push(res.event);
+    }
+    if (emitted.length > 0) {
+      this.persist();
+    }
+    return emitted;
+  }
+
+  getMemberProjection(memberId, atTime) {
+    const profile = TEAM_ROSTER.find((m) => m.id === memberId);
+    if (!profile) return null;
+    const now = atTime ?? this.nowFn();
+    const memberEvents = this.eventBus.getAll().filter((e) => e.member_id === memberId);
+    return projectMemberState(profile, memberEvents, now);
   }
 
   /**
@@ -276,63 +356,54 @@ export class TeamSpaceStore {
 
   getSnapshot(atTime) {
     const now = atTime ?? this.nowFn();
-    const allEvents = this.eventBus.getAll();
-    const latestByMember = new Map();
+    this.evaluateStaleEscalations(now);
 
+    const allEvents = this.eventBus.getAll();
+    const eventsByMember = new Map();
     for (const evt of allEvents) {
       if (!evt.member_id) continue;
-      const prev = latestByMember.get(evt.member_id);
-      if (!prev || evt.ts >= prev.ts) {
-        latestByMember.set(evt.member_id, evt);
+      let list = eventsByMember.get(evt.member_id);
+      if (!list) {
+        list = [];
+        eventsByMember.set(evt.member_id, list);
       }
+      list.push(evt);
     }
 
-    const members = TEAM_ROSTER.map((profile) => {
-      const last = latestByMember.get(profile.id);
-      const lastEventAt = last ? last.ts : now;
-      const ageMs = Math.max(0, now - lastEventAt);
-      const staleAgeSec = Math.floor(ageMs / 1000);
-      const rawStatus = last?.payload?.status ?? 'IDLE';
-      const isStale = ageMs > STALE_THRESHOLD_MS;
-      const status = isStale ? 'STALE' : rawStatus;
-      const animationActive = !isStale && status !== 'DONE';
-
-      return {
-        profile,
-        status,
-        rawStatus,
-        summary: last ? last.summary : '等待真实事件接入',
-        currentTaskId: last?.task_id ?? null,
-        currentProjectId: last?.project_id ?? DEFAULT_PROJECT_ID,
-        lastEventId: last?.event_id ?? null,
-        lastEventType: last?.type ?? null,
-        lastEventAt,
-        lastEventSource: last?.channel ?? 'system',
-        lastEventNote: last
-          ? `[v${last.schema_version}] ${last.type} via ${last.channel} (${last.source_ref})`
-          : '暂无事件',
-        staleAgeSec,
-        isStale,
-        animationActive,
-      };
-    });
+    const members = TEAM_ROSTER.map((profile) =>
+      projectMemberState(profile, eventsByMember.get(profile.id) ?? [], now),
+    );
 
     const pendingApprovals = this.approvals.filter((a) => a.status === 'PENDING');
     const latestDelivery =
       this.tasks.find((t) => t.status === 'DELIVERED')?.title ?? '暂无交付';
+
+    const staleBreakdown = {
+      FRESH: members.filter((m) => m.freshnessTier === 'FRESH').length,
+      STALE_L1: members.filter((m) => m.freshnessTier === 'STALE_L1').length,
+      STALE_L2: members.filter((m) => m.freshnessTier === 'STALE_L2').length,
+      OFFLINE: members.filter((m) => m.freshnessTier === 'OFFLINE').length,
+    };
 
     const widget = {
       updatedAt: now,
       pendingApprovals: pendingApprovals.length,
       activeMembers: members.filter((m) => m.status === 'WORKING').length,
       staleMembers: members.filter((m) => m.isStale).length,
+      staleAlertMembers: staleBreakdown.STALE_L2 + staleBreakdown.OFFLINE,
       latestDelivery,
       topAlert: pendingApprovals[0]?.title ?? null,
     };
 
     return {
       serverTime: now,
-      staleThresholdSec: STALE_THRESHOLD_MS / 1000,
+      staleThresholdSec: STALE_THRESHOLDS_MS.L1_SOFT / 1000,
+      staleThresholdsSec: {
+        L1_SOFT: STALE_THRESHOLDS_MS.L1_SOFT / 1000,
+        L2_HARD: STALE_THRESHOLDS_MS.L2_HARD / 1000,
+        OFFLINE: STALE_THRESHOLDS_MS.OFFLINE / 1000,
+      },
+      staleBreakdown,
       eventBusMeta: this.eventBus.getMeta(),
       members,
       approvals: [...this.approvals],

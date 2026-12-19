@@ -87,18 +87,29 @@ export function renderIsometricOffice(snapshot, selectedMemberId) {
       const selectedClass = selectedMemberId === profile.id ? 'is-selected' : '';
       const captainClass = profile.isCaptain ? 'is-captain' : '';
       const staleClass = isStale ? 'is-stale' : '';
+      const staleTier = m.freshnessTier ?? (isStale ? 'STALE_L1' : 'FRESH');
       const statusSlug = status.toLowerCase();
+      const staleLabel =
+        staleTier === 'STALE_L2'
+          ? 'STALE-L2 失联'
+          : staleTier === 'OFFLINE'
+            ? 'OFFLINE'
+            : staleTier === 'STALE_L1'
+              ? 'STALE-L1 >60s'
+              : STATUS_LABELS[status] ?? status;
 
       return `
         <button type="button"
-          class="workstation-node ${captainClass} ${selectedClass} ${staleClass} status-${statusSlug}"
+          class="workstation-node ${captainClass} ${selectedClass} ${staleClass} tier-${staleTier.toLowerCase()} status-${statusSlug}"
           data-action="select-member"
           data-member-id="${escapeHtml(profile.id)}"
           data-status="${escapeHtml(status)}"
+          data-business-status="${escapeHtml(m.businessStatus ?? status)}"
+          data-freshness-tier="${escapeHtml(staleTier)}"
           data-stale="${String(isStale)}"
           style="left:${profile.deskPos.x}%;top:${profile.deskPos.y}%;">
           <span class="status-bubble bubble-${statusSlug} ${animationActive ? 'bubble-animated' : 'bubble-static'}">
-            ${getBubbleGlyph(status)}
+            ${staleTier === 'STALE_L2' ? '⚠ L2' : staleTier === 'OFFLINE' ? 'OFF' : getBubbleGlyph(status)}
           </span>
           <div class="desk-cluster">
             ${renderPixelAvatar(profile, status, animationActive)}
@@ -108,7 +119,7 @@ export function renderIsometricOffice(snapshot, selectedMemberId) {
           </div>
           <div class="desk-label">
             <strong>${escapeHtml(profile.name)}</strong>
-            <span class="desk-status-tag">${escapeHtml(STATUS_LABELS[status] ?? status)}</span>
+            <span class="desk-status-tag">${escapeHtml(staleLabel)}</span>
           </div>
         </button>
       `;
@@ -119,15 +130,16 @@ export function renderIsometricOffice(snapshot, selectedMemberId) {
     <section class="office-stage" aria-label="等距像素办公室主舞台">
       <div class="office-stage-header">
         <div>
-          <span class="pill-live">真实事件驱动 · 无假进度百分比</span>
+          <span class="pill-live">真实事件驱动 · 分层 STALE 状态机 · 无假进度</span>
           <h2>AI 团队等距像素办公室（7 工位）</h2>
         </div>
         <div class="office-legend-mini">
           <span>⌨️ 工作中</span>
           <span>? 等拍板</span>
           <span>✋ 需要你</span>
-          <span>Zzz 空闲打盹</span>
-          <span>⏸ STALE(&gt;60s停动画)</span>
+          <span>Zzz 空闲</span>
+          <span>⏸ L1(&gt;60s停动画)</span>
+          <span>⚠ L2(&gt;5m告警)</span>
         </div>
       </div>
       <div class="iso-canvas">
@@ -155,12 +167,16 @@ export function renderMemberInspector(member) {
       <p class="muted-text">${escapeHtml(member.profile.roleSummary)}</p>
       <div class="inspector-grid">
         <div class="meta-box">
-          <span class="meta-label">当前状态（真实事件）</span>
-          <strong>${escapeHtml(member.status)} ${member.isStale ? '(超60s已停动画)' : '(实时)'}</strong>
+          <span class="meta-label">业务层状态 (Layer 1)</span>
+          <strong>${escapeHtml(member.businessStatus ?? member.status)}${member.approvalOverdue ? ' · 待拍板超时' : ''}</strong>
         </div>
         <div class="meta-box">
-          <span class="meta-label">最近事件距今</span>
-          <strong>${member.staleAgeSec}s</strong>
+          <span class="meta-label">新鲜度层级 (Layer 2)</span>
+          <strong>${escapeHtml(member.freshnessLabel ?? (member.isStale ? 'STALE-L1' : 'FRESH'))}（${member.staleAgeSec}s）</strong>
+        </div>
+        <div class="meta-box">
+          <span class="meta-label">动画引擎状态</span>
+          <strong>${member.animationActive ? '运行中（仅真实 FRESH）' : '已停止（防虚假活跃）'}</strong>
         </div>
         <div class="meta-box">
           <span class="meta-label">状态来源通道</span>
@@ -172,9 +188,12 @@ export function renderMemberInspector(member) {
         <p>${escapeHtml(member.summary)}</p>
         <small class="mono-dim">${escapeHtml(member.lastEventNote)}</small>
       </div>
-      <div class="inspector-actions">
+      <div class="inspector-actions btn-row">
         <button type="button" class="btn-secondary" data-action="send-heartbeat" data-member-id="${escapeHtml(member.profile.id)}">
-          写入真实同步事件（模拟队长同步）
+          发送纯心跳 (agent.heartbeat 恢复 FRESH)
+        </button>
+        <button type="button" class="btn-secondary" data-action="send-working" data-member-id="${escapeHtml(member.profile.id)}">
+          队长同步：切换为 WORKING
         </button>
       </div>
     </aside>
