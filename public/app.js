@@ -1,11 +1,13 @@
 import { escapeHtml, renderIsometricOffice, renderMemberInspector } from './components/office.js';
 import { renderTeamInternalPanel } from './components/internalPanel.js';
 import { renderApprovalDrawer } from './components/approvalDrawer.js';
+import { renderBudgetBar } from './components/budgetBar.js';
 
 const uiState = {
   snapshot: null,
   selectedMemberId: null,
   internalExpanded: false,
+  budgetDetailExpanded: false,
   sseConnected: false,
   error: null,
   internalFeedback: null,
@@ -150,6 +152,7 @@ function render() {
       </div>
     </header>
     ${uiState.error ? `<div class="error-banner" role="alert">${escapeHtml(uiState.error)}</div>` : ''}
+    ${renderBudgetBar(snap.budget, uiState.budgetDetailExpanded)}
     ${renderIsometricOffice(snap, uiState.selectedMemberId)}
     ${renderMemberInspector(selectedMember)}
     ${renderPrimaryColumns(snap)}
@@ -178,6 +181,40 @@ rootEl?.addEventListener('click', async (event) => {
   try {
     if (action === 'refresh') {
       await refreshState();
+      return;
+    }
+    if (action === 'toggle-budget-detail') {
+      uiState.budgetDetailExpanded = !uiState.budgetDetailExpanded;
+      render();
+      return;
+    }
+    if (action === 'budget-simulate') {
+      const tokens = Number(btn.dataset.tokens ?? 150000);
+      const data = await apiJson('/api/budget/usage', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          memberId: 'gemini',
+          tokens,
+          summary: `深度研报调用上报 +${tokens.toLocaleString()} tokens`,
+        }),
+      });
+      uiState.snapshot = data.snapshot;
+      render();
+      return;
+    }
+    if (action === 'budget-override') {
+      const data = await apiJson('/api/budget/override', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          extraTokens: 300_000,
+          reason: '用户确认阶段性加额放行',
+        }),
+      });
+      uiState.snapshot = data.snapshot;
+      uiState.error = null;
+      render();
       return;
     }
     if (action === 'open-approval-drawer') {

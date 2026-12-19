@@ -217,6 +217,25 @@ export function createAppServer(options = {}) {
         return;
       }
 
+      if (method === 'GET' && pathname === '/api/budget') {
+        sendJson(res, 200, store.getBudgetState());
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/budget/usage') {
+        const body = await readJsonBody(req);
+        const result = store.recordTokenUsage(body);
+        sendJson(res, 201, { ...result, snapshot: store.getSnapshot() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/budget/override') {
+        const body = await readJsonBody(req);
+        const result = store.grantBudgetOverride(body);
+        sendJson(res, 200, { ...result, snapshot: store.getSnapshot() });
+        return;
+      }
+
       const routineMatch = pathname.match(/^\/api\/routines\/([^/]+)\/promote$/);
       if (method === 'POST' && routineMatch) {
         const routine = store.promoteRoutine(routineMatch[1]);
@@ -238,6 +257,7 @@ export function createAppServer(options = {}) {
     } catch (err) {
       sendJson(res, err.statusCode ?? 400, {
         error: err.message,
+        ...(err.code ? { code: err.code } : {}),
         ...(err.details ? { details: err.details } : {}),
       });
     }
