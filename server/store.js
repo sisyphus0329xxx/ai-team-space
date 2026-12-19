@@ -419,6 +419,56 @@ export class TeamSpaceStore {
     return this.eventBus.query(filters);
   }
 
+  queryTasks(filters = {}) {
+    const projectId =
+      filters.projectId && filters.projectId !== 'ALL' ? String(filters.projectId) : null;
+    const ownerId =
+      filters.ownerId && filters.ownerId !== 'ALL' ? String(filters.ownerId) : null;
+    const status =
+      filters.status && filters.status !== 'ALL' ? String(filters.status).toUpperCase() : null;
+    const search = filters.search ? String(filters.search).trim().toLowerCase() : '';
+    const rawLimit = Number(filters.limit ?? 50);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.floor(rawLimit))) : 50;
+
+    let items = [...this.tasks];
+    if (projectId) {
+      items = items.filter((t) => (t.projectId ?? DEFAULT_PROJECT_ID) === projectId);
+    }
+    if (ownerId) {
+      items = items.filter((t) => t.ownerId === ownerId);
+    }
+    if (status) {
+      if (status === 'OPEN') {
+        items = items.filter((t) => t.status !== 'DELIVERED');
+      } else {
+        items = items.filter((t) => String(t.status ?? '').toUpperCase() === status);
+      }
+    }
+    if (search) {
+      items = items.filter((t) =>
+        [t.id, t.title, t.summary, t.evidence]
+          .filter(Boolean)
+          .some((field) => String(field).toLowerCase().includes(search)),
+      );
+    }
+
+    items.sort((a, b) => Number(b.updatedAt ?? 0) - Number(a.updatedAt ?? 0));
+
+    const summaryByStatus = {};
+    for (const task of items) {
+      const key = String(task.status ?? 'UNKNOWN');
+      summaryByStatus[key] = (summaryByStatus[key] ?? 0) + 1;
+    }
+
+    const sliced = items.slice(0, limit);
+    return {
+      total: items.length,
+      count: sliced.length,
+      summaryByStatus,
+      tasks: sliced,
+    };
+  }
+
   queryApprovals(filters = {}) {
     let items = [...this.approvals];
     if (filters.status && filters.status !== 'ALL') {
