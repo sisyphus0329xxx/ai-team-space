@@ -5,8 +5,10 @@ import {
   VALID_AGENT_STATUSES,
 } from '../shared/eventSchema.js';
 import { VALID_MEMBER_IDS } from '../shared/roster.js';
+import { ALL_APPROVAL_CATEGORIES } from '../shared/approvals.js';
+import { TASK_STATES } from '../shared/taskStates.js';
 
-const APPROVAL_CATEGORIES = Object.freeze(['MONEY', 'PUBLISH', 'DELETE', 'AUTH', 'FREE_PII']);
+const APPROVAL_CATEGORIES = ALL_APPROVAL_CATEGORIES;
 
 export const MCP_TOOLS = Object.freeze([
   {
@@ -111,6 +113,10 @@ export const MCP_TOOLS = Object.freeze([
           type: 'string',
           description: 'Optional idempotency key to prevent duplicate writes on retry.',
         },
+        idempotencyKey: {
+          type: 'string',
+          description: 'Alias for idempotency_key.',
+        },
         event_id: {
           type: 'string',
           description: 'Optional explicit event ID.',
@@ -194,11 +200,11 @@ export const MCP_TOOLS = Object.freeze([
     name: 'request_approval',
     title: 'Request Hard-Gate Approval',
     description:
-      'Submit a hard-gate approval request for irreversible actions (MONEY, PUBLISH, DELETE, AUTH, FREE_PII). Creates a PENDING approval item and transitions the requester to WAITING_APPROVAL.',
+      'Submit a hard-gate approval request for irreversible owner-only actions (spend/publish/send/install/permission and legacy MONEY/PUBLISH/DELETE/AUTH/FREE_PII). Creates a PENDING approval item (24h expiry, never auto-approved) and transitions the requester to WAITING_APPROVAL.',
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
-      idempotentHint: false,
+      idempotentHint: true,
       openWorldHint: false,
     },
     inputSchema: {
@@ -209,7 +215,7 @@ export const MCP_TOOLS = Object.freeze([
         category: {
           type: 'string',
           enum: [...APPROVAL_CATEGORIES],
-          description: 'Hard-gate category requiring human sign-off.',
+          description: 'Hard-gate category requiring human sign-off (owner-only: spend/publish/send/install/permission; legacy: MONEY/PUBLISH/DELETE/AUTH/FREE_PII).',
         },
         title: {
           type: 'string',
@@ -243,6 +249,14 @@ export const MCP_TOOLS = Object.freeze([
           type: 'string',
           description: 'Alias for taskId.',
         },
+        idempotency_key: {
+          type: 'string',
+          description: 'Optional idempotency key; duplicates return the original approval without creating a duplicate.',
+        },
+        idempotencyKey: {
+          type: 'string',
+          description: 'Alias for idempotency_key.',
+        },
         irreversibleImpact: {
           type: 'string',
           description: 'What cannot be undone once executed.',
@@ -262,7 +276,7 @@ export const MCP_TOOLS = Object.freeze([
     name: 'list_tasks',
     title: 'List Team Tasks',
     description:
-      'Query tasks in the AI Team Space ledger with optional project, owner ("ME" resolves to authenticated member), status ("ALL", "OPEN", "IN_PROGRESS", "WAITING_APPROVAL", "DELIVERED"), search, and limit filters.',
+      'Query tasks in the AI Team Space ledger with optional project, owner ("ME" resolves to authenticated member), simplified state ("queued", "running", "needs_owner", "done", "failed") or legacy status ("ALL", "OPEN", "IN_PROGRESS", "WAITING_APPROVAL", "DELIVERED"), search, and limit filters.',
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -289,9 +303,14 @@ export const MCP_TOOLS = Object.freeze([
           type: 'string',
           description: 'Alias for ownerId.',
         },
+        state: {
+          type: 'string',
+          enum: [...TASK_STATES, 'ALL'],
+          description: 'Optional simplified task state filter (queued, running, needs_owner, done, failed, or ALL).',
+        },
         status: {
           type: 'string',
-          description: 'Optional status filter: ALL, OPEN, IN_PROGRESS, WAITING_APPROVAL, DELIVERED.',
+          description: 'Optional status filter: ALL, OPEN, IN_PROGRESS, WAITING_APPROVAL, DELIVERED, or simplified state.',
         },
         search: {
           type: 'string',
@@ -357,6 +376,8 @@ function handleGetState(args, { store, principal }) {
     serverTime: snapshot.serverTime,
     activeProjectId: snapshot.activeProjectId ?? 'ALL',
     staleBreakdown: snapshot.staleBreakdown,
+    ownerOnlyCategories: snapshot.ownerOnlyCategories,
+    taskStates: snapshot.taskStates,
     budget: snapshot.budget,
     widget: snapshot.widget,
     eventBusMeta: snapshot.eventBusMeta,
@@ -399,7 +420,7 @@ function handlePostEvent(args, { store, auth, principal }) {
     {
       schema_version: args.schema_version,
       event_id: args.event_id,
-      idempotency_key: args.idempotency_key,
+      idempotency_key: args.idempotency_key ?? args.idempotencyKey,
       ts: args.ts,
       type: args.type,
       channel: args.channel ?? 'mcp_remote',
@@ -451,13 +472,14 @@ function handleRequestApproval(args, { store, auth, principal }) {
   const requesterId = String(args.requesterId ?? args.requester_id ?? principal.memberId);
   auth.assertMemberAccess(principal, requesterId, 'requesterId');
 
-  const approval = store.createApproval({
+  const { approval, deduplicated } = store.createApprovalWithMeta({
     category: args.category,
     title: args.title,
     summary: args.summary,
     requesterId,
     projectId: args.projectId ?? args.project_id,
     taskId: args.taskId ?? args.task_id,
+    idempotency_key: args.idempotency_key ?? args.idempotencyKey,
     irreversibleImpact: args.irreversibleImpact,
     rollbackPoint: args.rollbackPoint,
     evidenceRef: args.evidenceRef,
@@ -465,6 +487,7 @@ function handleRequestApproval(args, { store, auth, principal }) {
 
   return {
     approval,
+    deduplicated,
     pendingCount: store.queryApprovals({ status: 'PENDING' }).length,
     member: store.getMemberProjection(requesterId),
   };
@@ -488,6 +511,7 @@ function handleListTasks(args, { store, principal }) {
   const filters = {
     projectId: projectId ? String(projectId) : 'ALL',
     ownerId: ownerId ? String(ownerId) : 'ALL',
+    ...(args.state !== undefined ? { state: String(args.state) } : {}),
     status: args.status ? String(args.status).toUpperCase() : 'ALL',
     search: args.search ? String(args.search) : '',
     limit: args.limit,

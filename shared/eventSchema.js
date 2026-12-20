@@ -22,6 +22,7 @@ export const EVENT_TYPES = Object.freeze([
   'handoff.created',
   'approval.requested',
   'approval.resolved',
+  'approval.expired',
   'budget.usage_recorded',
   'budget.threshold_crossed',
   'budget.override_granted',
@@ -139,6 +140,13 @@ export function validateTeamEvent(raw) {
       if (!['APPROVED', 'REJECTED', 'CHANGES_REQUESTED'].includes(raw.payload.decision)) {
         errors.push('approval.resolved requires valid payload.decision');
       }
+    } else if (raw.type === 'approval.expired') {
+      if (!raw.payload.approval_id) {
+        errors.push('approval.expired requires payload.approval_id');
+      }
+      if (raw.payload.decision !== undefined && raw.payload.decision !== 'REJECTED') {
+        errors.push('approval.expired payload.decision must be "REJECTED" (never auto-approve)');
+      }
     } else if (raw.type === 'budget.usage_recorded') {
       if (typeof raw.payload.tokens !== 'number' || raw.payload.tokens < 0) {
         errors.push('budget.usage_recorded requires non-negative numeric payload.tokens');
@@ -154,24 +162,31 @@ export function validateTeamEvent(raw) {
     return { ok: false, errors };
   }
 
+  const event = {
+    schema_version: EVENT_SCHEMA_VERSION,
+    event_id: raw.event_id.trim(),
+    idempotency_key: raw.idempotency_key.trim(),
+    ts: raw.ts,
+    actor: raw.actor_id,
+    kind: raw.type,
+    type: raw.type,
+    channel: raw.channel,
+    actor_id: raw.actor_id,
+    member_id: raw.member_id ?? null,
+    project_id: raw.project_id.trim(),
+    task_id: raw.task_id ? String(raw.task_id) : null,
+    trace_id: String(raw.trace_id ?? `tr-${raw.ts}`),
+    source_ref: String(raw.source_ref ?? `${raw.channel}:${raw.event_id}`),
+    summary: raw.summary.trim(),
+    payload: { ...raw.payload },
+  };
+  if (Number.isInteger(raw.seq) && raw.seq > 0) {
+    event.seq = raw.seq;
+  }
+
   return {
     ok: true,
-    event: {
-      schema_version: EVENT_SCHEMA_VERSION,
-      event_id: raw.event_id.trim(),
-      idempotency_key: raw.idempotency_key.trim(),
-      ts: raw.ts,
-      type: raw.type,
-      channel: raw.channel,
-      actor_id: raw.actor_id,
-      member_id: raw.member_id ?? null,
-      project_id: raw.project_id.trim(),
-      task_id: raw.task_id ? String(raw.task_id) : null,
-      trace_id: String(raw.trace_id ?? `tr-${raw.ts}`),
-      source_ref: String(raw.source_ref ?? `${raw.channel}:${raw.event_id}`),
-      summary: raw.summary.trim(),
-      payload: { ...raw.payload },
-    },
+    event,
   };
 }
 

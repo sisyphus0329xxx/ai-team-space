@@ -6,6 +6,8 @@ export const STALE_THRESHOLDS_MS = Object.freeze({
   OFFLINE: 900_000,  // > 15m: offline archive
 });
 
+export const STUCK_THRESHOLD_MS = 90_000; // > 90s while running/WORKING => derived stuck=true
+
 export const FRESHNESS_META = Object.freeze({
   FRESH: { tier: 'FRESH', label: '实时 FRESH', severity: 'ok' },
   STALE_L1: { tier: 'STALE_L1', label: 'STALE-L1 (>60s 停动画)', severity: 'warn' },
@@ -63,7 +65,7 @@ export function computeFreshnessTier(ageMs) {
  * Separates Layer 1 (businessStatus) from Layer 2 (freshnessTier) so animation NEVER fakes activity.
  */
 export function projectMemberState(profile, memberEvents, now) {
-  const ordered = [...memberEvents].sort((a, b) => a.ts - b.ts);
+  const ordered = [...memberEvents].sort((a, b) => (a.ts - b.ts) || ((a.seq ?? 0) - (b.seq ?? 0)));
 
   let businessStatus = 'IDLE';
   let summary = '等待真实事件接入';
@@ -106,6 +108,8 @@ export function projectMemberState(profile, memberEvents, now) {
   const freshnessTier = computeFreshnessTier(ageMs);
   const isStale = freshnessTier !== 'FRESH';
   const staleSince = isStale ? lastEventAt + STALE_THRESHOLDS_MS.L1_SOFT : null;
+  const stuck = businessStatus === 'WORKING' && ageMs > STUCK_THRESHOLD_MS;
+  const stuckSince = stuck ? lastEventAt + STUCK_THRESHOLD_MS : null;
 
   const isWaitingHuman = businessStatus === 'WAITING_APPROVAL' || businessStatus === 'NEEDS_YOU';
   const approvalOverdue = isWaitingHuman && isStale;
@@ -135,6 +139,8 @@ export function projectMemberState(profile, memberEvents, now) {
     isStale,
     staleSince,
     staleAgeSec,
+    stuck,
+    stuckSince,
     approvalOverdue,
     requiresEscalation,
     animationActive,

@@ -1,6 +1,8 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { getEventSchemaDescriptor } from '../shared/eventSchema.js';
 import {
@@ -22,6 +24,9 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
 
+export const MAX_CONCURRENT_SSE = 8;
+export const SSE_HEARTBEAT_INTERVAL_MS = 18_000;
+
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -31,12 +36,104 @@ const MIME_TYPES = {
   '.png': 'image/png',
 };
 
-export function sendJson(res, status, data) {
-  res.writeHead(status, {
+function sha256Digest(value) {
+  return crypto.createHash('sha256').update(String(value), 'utf8').digest();
+}
+
+export function clientAcceptsGzip(req) {
+  const header = String(req?.headers?.['accept-encoding'] ?? '').toLowerCase();
+  if (!header) return false;
+  for (const part of header.split(',')) {
+    const [encRaw, ...params] = part.trim().split(';');
+    const enc = encRaw.trim();
+    if (enc !== 'gzip' && enc !== '*') continue;
+    let q = 1;
+    for (const p of params) {
+      const m = p.trim().match(/^q=([0-9.]+)$/);
+      if (m) q = Number(m[1]);
+    }
+    if (q > 0) return true;
+  }
+  return false;
+}
+
+export function resolveDashboardBasicAuth(options = {}) {
+  if (options.basicAuth === false || options.basicAuth === null) return null;
+  if (options.basicAuth && typeof options.basicAuth === 'object') {
+    const username = String(options.basicAuth.username ?? '').trim();
+    const password = String(options.basicAuth.password ?? '');
+    if (username && password) return { username, password };
+    return null;
+  }
+  const raw =
+    typeof options.basicAuth === 'string'
+      ? options.basicAuth
+      : process.env.DASHBOARD_BASIC_AUTH;
+  if (raw && String(raw).trim()) {
+    const trimmed = String(raw).trim();
+    const idx = trimmed.indexOf(':');
+    if (idx > 0) {
+      return {
+        username: trimmed.slice(0, idx),
+        password: trimmed.slice(idx + 1),
+      };
+    }
+  }
+  const envUser = process.env.DASHBOARD_AUTH_USER;
+  const envPass = process.env.DASHBOARD_AUTH_PASS;
+  if (envUser && envPass) {
+    return { username: String(envUser), password: String(envPass) };
+  }
+  return null;
+}
+
+function verifyDashboardBasicAuth(req, config) {
+  if (!config) return true;
+  const header = String(req?.headers?.authorization ?? '');
+  const match = header.match(/^Basic\s+(\S+)$/i);
+  if (!match) return false;
+  let decoded = '';
+  try {
+    decoded = Buffer.from(match[1], 'base64').toString('utf8');
+  } catch {
+    return false;
+  }
+  const sepIdx = decoded.indexOf(':');
+  if (sepIdx < 0) return false;
+  const suppliedUser = decoded.slice(0, sepIdx);
+  const suppliedPass = decoded.slice(sepIdx + 1);
+  const userOk = crypto.timingSafeEqual(sha256Digest(suppliedUser), sha256Digest(config.username));
+  const passOk = crypto.timingSafeEqual(sha256Digest(suppliedPass), sha256Digest(config.password));
+  return userOk && passOk;
+}
+
+function isPublicDashboardBypass(pathname) {
+  return (
+    pathname === '/mcp' ||
+    pathname === '/mcp/' ||
+    pathname.startsWith('/.well-known/') ||
+    pathname.startsWith('/oauth/') ||
+    pathname === '/api/health'
+  );
+}
+
+export function sendJson(res, status, data, reqOverride) {
+  const req = reqOverride ?? res._req;
+  const raw = Buffer.from(JSON.stringify(data), 'utf8');
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
-  });
-  res.end(JSON.stringify(data));
+  };
+  if (req && status !== 204 && status !== 304 && clientAcceptsGzip(req)) {
+    const compressed = zlib.gzipSync(raw);
+    headers['Content-Encoding'] = 'gzip';
+    headers.Vary = 'Accept-Encoding';
+    res.writeHead(status, headers);
+    res.end(compressed);
+    return;
+  }
+  res.writeHead(status, headers);
+  res.end(raw);
 }
 
 export async function readJsonBody(req) {
@@ -113,6 +210,10 @@ export function createAppServer(options = {}) {
   const store = options.store ?? new TeamSpaceStore();
   const publicDir = options.publicDir ?? path.join(ROOT_DIR, 'public');
   const sharedDir = options.sharedDir ?? path.join(ROOT_DIR, 'shared');
+  const dashboardBasicAuth = resolveDashboardBasicAuth(options);
+  const maxSseConnections = options.maxSseConnections ?? MAX_CONCURRENT_SSE;
+  const sseHeartbeatMs = options.sseHeartbeatMs ?? SSE_HEARTBEAT_INTERVAL_MS;
+  const activeSseClients = new Set();
   const mcpAuth =
     options.mcpAuth ??
     new McpAuthManager({
@@ -175,13 +276,23 @@ export function createAppServer(options = {}) {
   }
 
   function sendOAuthJson(req, res, status, data, extraHeaders = {}) {
-    res.writeHead(status, {
+    const raw = Buffer.from(JSON.stringify(data), 'utf8');
+    const headers = {
       'Content-Type': 'application/json; charset=utf-8',
       Pragma: 'no-cache',
       ...buildOAuthCorsHeaders(req),
       ...extraHeaders,
-    });
-    res.end(JSON.stringify(data));
+    };
+    if (status !== 204 && status !== 304 && clientAcceptsGzip(req)) {
+      const compressed = zlib.gzipSync(raw);
+      headers['Content-Encoding'] = 'gzip';
+      headers.Vary = headers.Vary ? `${headers.Vary}, Accept-Encoding` : 'Accept-Encoding';
+      res.writeHead(status, headers);
+      res.end(compressed);
+      return;
+    }
+    res.writeHead(status, headers);
+    res.end(raw);
   }
 
   function buildOAuthSummary(baseUrl) {
@@ -201,12 +312,153 @@ export function createAppServer(options = {}) {
     };
   }
 
+  function handleEventSse(req, res, url) {
+    if (activeSseClients.size >= maxSseConnections) {
+      res.setHeader('Retry-After', '5');
+      sendJson(res, 429, {
+        error: 'Too many concurrent SSE connections',
+        code: 'SSE_LIMIT_EXCEEDED',
+        limit: maxSseConnections,
+      });
+      return;
+    }
+
+    const rawLastEventId = req.headers['last-event-id'] ?? url.searchParams.get('lastEventId');
+    const hasLastEventId =
+      rawLastEventId !== undefined && rawLastEventId !== null && String(rawLastEventId).trim() !== '';
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+
+    const clientEntry = { res };
+    activeSseClients.add(clientEntry);
+
+    let replaying = true;
+    let lastSentSeq = 0;
+    const bufferedEvents = [];
+
+    const writeFrame = (chunk) => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(chunk);
+    };
+
+    const unsubscribeEvent = store.eventBus.subscribe((evt) => {
+      if (replaying) {
+        bufferedEvents.push(evt);
+        return;
+      }
+      if (evt.seq <= lastSentSeq) return;
+      lastSentSeq = evt.seq;
+      writeFrame(`id: ${evt.seq}\nevent: event\ndata: ${JSON.stringify(evt)}\n\n`);
+    });
+
+    const unsubscribeSnap = store.subscribe((snapshot) => {
+      if (replaying) return;
+      const seq = snapshot?.eventBusMeta?.lastSeq ?? lastSentSeq;
+      writeFrame(`id: ${seq}\ndata: ${JSON.stringify(snapshot)}\n\n`);
+    });
+
+    if (hasLastEventId) {
+      const trimmed = String(rawLastEventId).trim();
+      const validInt = /^\d+$/.test(trimmed);
+      const parsedId = validInt ? Number(trimmed) : -1;
+
+      if (!validInt || parsedId < 0) {
+        const snapshot = store.getSnapshot();
+        const meta = store.eventBus.getMeta();
+        writeFrame(
+          `id: ${meta.lastSeq}\nevent: resync\ndata: ${JSON.stringify({
+            resync: true,
+            reason: 'INVALID_LAST_EVENT_ID',
+            lastEventId: trimmed,
+            compactedThroughSeq: meta.compactedThroughSeq,
+            earliestSeq: meta.earliestSeq,
+            lastSeq: meta.lastSeq,
+            snapshot,
+          })}\n\n`,
+        );
+        lastSentSeq = meta.lastSeq;
+      } else {
+        const replay = store.replayEventsSince(parsedId);
+        if (replay.resyncRequired) {
+          writeFrame(
+            `id: ${replay.lastSeq}\nevent: resync\ndata: ${JSON.stringify({
+              resync: true,
+              reason: replay.reason ?? 'EVENT_LOG_COMPACTED',
+              lastEventId: parsedId,
+              compactedThroughSeq: replay.compactedThroughSeq,
+              earliestSeq: replay.earliestSeq,
+              lastSeq: replay.lastSeq,
+              snapshot: replay.snapshot,
+            })}\n\n`,
+          );
+          lastSentSeq = replay.lastSeq;
+        } else {
+          lastSentSeq = parsedId;
+          for (const evt of replay.events) {
+            writeFrame(`id: ${evt.seq}\nevent: event\ndata: ${JSON.stringify(evt)}\n\n`);
+            if (evt.seq > lastSentSeq) lastSentSeq = evt.seq;
+          }
+        }
+      }
+    } else {
+      const snap = store.getSnapshot();
+      const seq = snap?.eventBusMeta?.lastSeq ?? 0;
+      writeFrame(`id: ${seq}\ndata: ${JSON.stringify(snap)}\n\n`);
+      lastSentSeq = seq;
+    }
+
+    replaying = false;
+    for (const evt of bufferedEvents) {
+      if (evt.seq <= lastSentSeq) continue;
+      lastSentSeq = evt.seq;
+      writeFrame(`id: ${evt.seq}\nevent: event\ndata: ${JSON.stringify(evt)}\n\n`);
+    }
+    bufferedEvents.length = 0;
+
+    const heartbeat = setInterval(() => {
+      writeFrame(`: heartbeat ${Date.now()}\n\n`);
+    }, sseHeartbeatMs);
+    heartbeat.unref?.();
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      clearInterval(heartbeat);
+      unsubscribeEvent();
+      unsubscribeSnap();
+      activeSseClients.delete(clientEntry);
+    };
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
+  }
+
   const server = http.createServer(async (req, res) => {
+    res._req = req;
     const url = new URL(req.url ?? '/', 'http://localhost');
     const pathname = url.pathname;
     const method = req.method ?? 'GET';
 
     try {
+      if (
+        dashboardBasicAuth &&
+        !isPublicDashboardBypass(pathname) &&
+        !verifyDashboardBasicAuth(req, dashboardBasicAuth)
+      ) {
+        res.setHeader('WWW-Authenticate', 'Basic realm="ai-team-space", charset="UTF-8"');
+        sendJson(res, 401, {
+          error: 'Unauthorized',
+          code: 'BASIC_AUTH_REQUIRED',
+        });
+        return;
+      }
+
       if (pathname === '/mcp' || pathname === '/mcp/') {
         await mcpHandler.handleRequest(req, res, url);
         return;
@@ -564,8 +816,37 @@ export function createAppServer(options = {}) {
       }
 
       if (method === 'GET' && pathname === '/api/events') {
+        const accept = String(req.headers.accept ?? '').toLowerCase();
+        if (accept.includes('text/event-stream') && !accept.includes('application/json')) {
+          handleEventSse(req, res, url);
+          return;
+        }
+        if (url.searchParams.has('since')) {
+          const sinceRaw = String(url.searchParams.get('since') ?? '').trim();
+          if (!/^\d+$/.test(sinceRaw)) {
+            sendJson(res, 400, {
+              error: 'since must be a non-negative integer',
+              code: 'INVALID_SINCE_SEQ',
+            });
+            return;
+          }
+          const result = store.replayEventsSince(Number(sinceRaw), {
+            type: url.searchParams.get('type') || undefined,
+            kind: url.searchParams.get('kind') || undefined,
+            channel: url.searchParams.get('channel') || undefined,
+            memberId: url.searchParams.get('memberId') || undefined,
+            projectId: url.searchParams.get('projectId') || undefined,
+            limit: url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : undefined,
+          });
+          if (result.resyncRequired) {
+            res.setHeader('X-Resync-Required', 'true');
+          }
+          sendJson(res, 200, result);
+          return;
+        }
         const events = store.queryEvents({
           type: url.searchParams.get('type') || undefined,
+          kind: url.searchParams.get('kind') || undefined,
           channel: url.searchParams.get('channel') || undefined,
           memberId: url.searchParams.get('memberId') || undefined,
           projectId: url.searchParams.get('projectId') || undefined,
@@ -579,22 +860,7 @@ export function createAppServer(options = {}) {
       }
 
       if (method === 'GET' && pathname === '/api/stream') {
-        res.writeHead(200, {
-          'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-cache',
-          Connection: 'keep-alive',
-        });
-        res.write(`data: ${JSON.stringify(store.getSnapshot())}\n\n`);
-        const unsubscribe = store.subscribe((snapshot) => {
-          res.write(`data: ${JSON.stringify(snapshot)}\n\n`);
-        });
-        const heartbeat = setInterval(() => {
-          res.write(`: heartbeat ${Date.now()}\n\n`);
-        }, 15_000);
-        req.on('close', () => {
-          clearInterval(heartbeat);
-          unsubscribe();
-        });
+        handleEventSse(req, res, url);
         return;
       }
 
@@ -646,8 +912,12 @@ export function createAppServer(options = {}) {
 
       if (method === 'POST' && pathname === '/api/approvals') {
         const body = await readJsonBody(req);
-        const approval = store.createApproval(body);
-        sendJson(res, 201, { approval, snapshot: store.getSnapshot() });
+        const { approval, deduplicated } = store.createApprovalWithMeta(body);
+        sendJson(res, deduplicated ? 200 : 201, {
+          approval,
+          deduplicated,
+          snapshot: store.getSnapshot(),
+        });
         return;
       }
 

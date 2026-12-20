@@ -5,11 +5,24 @@ import {
   createTeamEvent,
   DEFAULT_PROJECT_ID,
   normalizeLegacyActivity,
+  validateTeamEvent,
 } from '../shared/eventSchema.js';
+import {
+  APPROVAL_EXPIRY_MS,
+  matchesApprovalCategory,
+  normalizeApprovalCategory,
+  OWNER_ONLY_CATEGORIES,
+} from '../shared/approvals.js';
+import {
+  enrichTask,
+  normalizeTaskState,
+  TASK_STATES,
+} from '../shared/taskStates.js';
 import {
   assertValidTransition,
   projectMemberState,
   STALE_THRESHOLDS_MS,
+  STUCK_THRESHOLD_MS,
 } from '../shared/stateMachine.js';
 import {
   DEFAULT_TOKEN_LIMIT,
@@ -20,19 +33,51 @@ import {
   computeProjectSummaries,
   filterSnapshotByProject,
 } from '../shared/retrospective.js';
+import {
+  COMPACTION_KEEP_EVENTS,
+  EventLog,
+  resolveDataPaths,
+  SNAPSHOT_INTERVAL,
+} from './eventLog.js';
 import { EventBus } from './eventBus.js';
 import { createInitialSeed } from './seed.js';
 
+export {
+  OWNER_ONLY_CATEGORIES,
+  APPROVAL_EXPIRY_MS,
+  TASK_STATES,
+  SNAPSHOT_INTERVAL,
+  COMPACTION_KEEP_EVENTS,
+  STUCK_THRESHOLD_MS,
+};
 export const STALE_THRESHOLD_MS = STALE_THRESHOLDS_MS.L1_SOFT;
 export const MAX_DIGEST_ITEMS = 3;
 
 export class TeamSpaceStore {
   constructor(options = {}) {
-    this.persistPath = options.persistPath;
+    const resolved = resolveDataPaths(options.dataDir ?? options.persistPath);
+    this.dataDir = resolved.dataDir;
+    this.persistPath = options.persistPath ?? resolved.persistPath;
+    this.eventLogPath = options.eventLogPath ?? resolved.eventLogPath;
+    this.snapshotPath = options.snapshotPath ?? resolved.snapshotPath;
+    this.snapshotInterval = options.snapshotInterval ?? SNAPSHOT_INTERVAL;
+    this.compactionKeep = options.compactionKeep ?? COMPACTION_KEEP_EVENTS;
+    this.approvalExpiryMs = options.approvalExpiryMs ?? APPROVAL_EXPIRY_MS;
     this.nowFn = options.nowFn ?? (() => Date.now());
     this.baseTokenLimit = options.baseTokenLimit ?? DEFAULT_TOKEN_LIMIT;
     this.listeners = new Set();
-    this.eventBus = new EventBus();
+
+    this.eventLog = new EventLog({
+      eventLogPath: this.eventLogPath,
+      snapshotPath: this.snapshotPath,
+      snapshotInterval: this.snapshotInterval,
+      compactionKeep: this.compactionKeep,
+    });
+    this.compactedMemberTail = new Map();
+    this.compactedBudgetEvents = [];
+    this.approvalIdempotencyIndex = new Map();
+
+    this.eventBus = this._createEventBus([], {});
     this.approvals = [];
     this.tasks = [];
     this.handoffs = [];
@@ -42,33 +87,249 @@ export class TeamSpaceStore {
     this.loadOrSeed();
   }
 
+  _createEventBus(initialEvents = [], busOptions = {}) {
+    return new EventBus(initialEvents, {
+      eventLog: this.eventLog,
+      snapshotInterval: this.snapshotInterval,
+      compactionKeep: this.compactionKeep,
+      onCompact: (dropped) => this._foldCompactedEvents(dropped),
+      onSnapshot: (seq) => this._writeEventSnapshot(seq),
+      ...busOptions,
+    });
+  }
+
+  _rebuildApprovalIdempotencyIndex() {
+    this.approvalIdempotencyIndex.clear();
+    for (const item of this.approvals) {
+      if (item && typeof item.idempotencyKey === 'string' && item.idempotencyKey.trim()) {
+        this.approvalIdempotencyIndex.set(item.idempotencyKey.trim(), item.id);
+      }
+    }
+  }
+
+  _enrichSeedApproval(item) {
+    if (!item || typeof item !== 'object') return item;
+    const norm = normalizeApprovalCategory(item.category);
+    const createdAt = typeof item.createdAt === 'number' ? item.createdAt : this.nowFn();
+    return {
+      ...item,
+      ...(norm.ok ? { ownerOnlyCategory: norm.ownerOnlyCategory, ownerOnly: true } : {}),
+      expiresAt: typeof item.expiresAt === 'number' ? item.expiresAt : createdAt + this.approvalExpiryMs,
+    };
+  }
+
+  _foldCompactedEvents(droppedEvents) {
+    if (!Array.isArray(droppedEvents) || droppedEvents.length === 0) return;
+
+    // Preserve latest liveness event and latest business-status event per member
+    for (const evt of droppedEvents) {
+      if (evt.member_id) {
+        const existing = this.compactedMemberTail.get(evt.member_id) ?? [];
+        const combined = [...existing, evt].sort((a, b) => (a.ts - b.ts) || ((a.seq ?? 0) - (b.seq ?? 0)));
+        const livenessEvents = combined.filter((e) => e.type !== 'agent.stale_escalated');
+        const lastLiveness = livenessEvents[livenessEvents.length - 1] ?? null;
+        const businessEvents = combined.filter(
+          (e) => e.type !== 'agent.heartbeat' && e.type !== 'agent.stale_escalated' && e.payload && typeof e.payload.status === 'string',
+        );
+        const lastBusiness = businessEvents[businessEvents.length - 1] ?? null;
+
+        const nextTail = [];
+        if (lastBusiness) nextTail.push(lastBusiness);
+        if (lastLiveness && lastLiveness.event_id !== lastBusiness?.event_id) {
+          nextTail.push(lastLiveness);
+        }
+        nextTail.sort((a, b) => (a.ts - b.ts) || ((a.seq ?? 0) - (b.seq ?? 0)));
+        this.compactedMemberTail.set(evt.member_id, nextTail);
+      }
+    }
+
+    // Fold compacted budget usage and override events into O(1) synthetic aggregates
+    const usageBuckets = new Map();
+    let totalOverride = 0;
+    let overrideTs = 0;
+    for (const evt of [...this.compactedBudgetEvents, ...droppedEvents]) {
+      if (evt.type === 'budget.usage_recorded') {
+        const memberId = evt.member_id ?? 'muse';
+        const projectId = evt.project_id ?? DEFAULT_PROJECT_ID;
+        const key = `${memberId}::${projectId}`;
+        const prev = usageBuckets.get(key) ?? {
+          memberId,
+          projectId,
+          tokens: 0,
+          costUsd: 0,
+          ts: evt.ts,
+        };
+        const tokens = Number(evt.payload?.tokens ?? 0);
+        const cost =
+          typeof evt.payload?.cost_usd === 'number'
+            ? evt.payload.cost_usd
+            : (tokens / 1_000_000) * 2.5;
+        prev.tokens += tokens;
+        prev.costUsd += cost;
+        prev.ts = Math.max(prev.ts, evt.ts);
+        usageBuckets.set(key, prev);
+      } else if (evt.type === 'budget.override_granted') {
+        totalOverride += Number(evt.payload?.extra_tokens ?? 0);
+        overrideTs = Math.max(overrideTs, evt.ts);
+      }
+    }
+
+    const foldedBudget = [];
+    for (const [key, bucket] of usageBuckets.entries()) {
+      if (bucket.tokens <= 0) continue;
+      foldedBudget.push(
+        createTeamEvent({
+          event_id: `evt-compacted-usage-${key}`,
+          idempotency_key: `compacted-usage:${key}`,
+          ts: bucket.ts,
+          type: 'budget.usage_recorded',
+          channel: 'budget_guard',
+          actor_id: 'system',
+          member_id: bucket.memberId,
+          project_id: bucket.projectId,
+          source_ref: 'compaction:usage',
+          summary: `Compacted token usage baseline (${bucket.tokens})`,
+          payload: {
+            tokens: bucket.tokens,
+            cost_usd: Number(bucket.costUsd.toFixed(4)),
+            compacted: true,
+          },
+        }),
+      );
+    }
+    if (totalOverride > 0) {
+      foldedBudget.push(
+        createTeamEvent({
+          event_id: 'evt-compacted-override',
+          idempotency_key: 'compacted-override',
+          ts: overrideTs || this.nowFn(),
+          type: 'budget.override_granted',
+          channel: 'budget_guard',
+          actor_id: 'user',
+          member_id: null,
+          project_id: DEFAULT_PROJECT_ID,
+          source_ref: 'compaction:override',
+          summary: `Compacted budget override baseline (+${totalOverride})`,
+          payload: {
+            extra_tokens: totalOverride,
+            reason: 'compacted_baseline',
+            compacted: true,
+          },
+        }),
+      );
+    }
+    this.compactedBudgetEvents = foldedBudget;
+  }
+
+  _writeEventSnapshot(seq) {
+    if (!this.snapshotPath) return;
+    this.eventLog.writeSnapshotSync({
+      snapshotSeq: seq,
+      savedAt: this.nowFn(),
+      lastSeq: this.eventBus.lastSeq,
+      compactedThroughSeq: this.eventBus.compactedThroughSeq,
+      approvals: this.approvals,
+      tasks: this.tasks,
+      handoffs: this.handoffs,
+      digest: this.digest,
+      routines: this.routines,
+      notionInbox: this.notionInbox,
+      compactedMemberTail: Object.fromEntries(this.compactedMemberTail.entries()),
+      compactedBudgetEvents: this.compactedBudgetEvents,
+    });
+  }
+
   loadOrSeed() {
-    if (this.persistPath && fs.existsSync(this.persistPath)) {
+    const hasEventLog = Boolean(this.eventLogPath && fs.existsSync(this.eventLogPath));
+    const hasSnapshot = Boolean(this.snapshotPath && fs.existsSync(this.snapshotPath));
+    const hasLegacyState = Boolean(this.persistPath && fs.existsSync(this.persistPath));
+
+    if (hasEventLog || hasSnapshot) {
+      try {
+        const snapData = hasSnapshot ? this.eventLog.readSnapshotSync() : null;
+        let legacyState = null;
+        if (hasLegacyState) {
+          try {
+            legacyState = JSON.parse(fs.readFileSync(this.persistPath, 'utf-8'));
+          } catch {
+            legacyState = null;
+          }
+        }
+        const base = snapData ?? legacyState ?? {};
+        const logEvents = hasEventLog ? this.eventLog.readAllSync() : [];
+        const normalizedEvents = logEvents.map((e) =>
+          e.schema_version === '1.0' ? e : normalizeLegacyActivity(e, this.nowFn()),
+        );
+
+        this.approvals = (base.approvals ?? []).map((a) => this._enrichSeedApproval(a));
+        this.tasks = base.tasks ?? [];
+        this.handoffs = base.handoffs ?? [];
+        this.digest = (base.digest ?? []).slice(0, MAX_DIGEST_ITEMS);
+        this.routines = base.routines ?? [];
+        this.notionInbox = base.notionInbox ?? [];
+        this.compactedMemberTail = new Map(Object.entries(base.compactedMemberTail ?? {}));
+        this.compactedBudgetEvents = Array.isArray(base.compactedBudgetEvents)
+          ? base.compactedBudgetEvents
+          : [];
+        this._rebuildApprovalIdempotencyIndex();
+
+        this.eventBus = this._createEventBus(normalizedEvents, {
+          hydrateOnly: true,
+          initialLastSeq: Math.max(
+            Number(base.lastSeq ?? 0),
+            Number(base.snapshotSeq ?? 0),
+            Number(legacyState?.lastSeq ?? 0),
+          ),
+          initialCompactedThroughSeq: Number(
+            base.compactedThroughSeq ?? legacyState?.compactedThroughSeq ?? 0,
+          ),
+          initialLastSnapshotSeq: Number(base.snapshotSeq ?? 0),
+        });
+        return;
+      } catch {
+        // Fallback to legacy state / seed on unreadable files
+      }
+    }
+
+    if (hasLegacyState) {
       try {
         const parsed = JSON.parse(fs.readFileSync(this.persistPath, 'utf-8'));
         const normalizedEvents = (parsed.events ?? []).map((e) =>
           e.schema_version === '1.0' ? e : normalizeLegacyActivity(e, this.nowFn()),
         );
-        this.eventBus = new EventBus(normalizedEvents);
-        this.approvals = parsed.approvals ?? [];
+        this.approvals = (parsed.approvals ?? []).map((a) => this._enrichSeedApproval(a));
         this.tasks = parsed.tasks ?? [];
         this.handoffs = parsed.handoffs ?? [];
         this.digest = (parsed.digest ?? []).slice(0, MAX_DIGEST_ITEMS);
         this.routines = parsed.routines ?? [];
         this.notionInbox = parsed.notionInbox ?? [];
+        this.compactedMemberTail = new Map(Object.entries(parsed.compactedMemberTail ?? {}));
+        this.compactedBudgetEvents = Array.isArray(parsed.compactedBudgetEvents)
+          ? parsed.compactedBudgetEvents
+          : [];
+        this._rebuildApprovalIdempotencyIndex();
+        this.eventBus = this._createEventBus(normalizedEvents, {
+          hydrateOnly: true,
+          initialLastSeq: Number(parsed.lastSeq ?? 0),
+          initialCompactedThroughSeq: Number(parsed.compactedThroughSeq ?? 0),
+        });
         return;
       } catch {
         // Fallback to seed on unreadable state
       }
     }
+
     const seed = createInitialSeed(this.nowFn());
-    this.eventBus = new EventBus(seed.events);
-    this.approvals = seed.approvals;
+    this.approvals = seed.approvals.map((a) => this._enrichSeedApproval(a));
     this.tasks = seed.tasks;
     this.handoffs = seed.handoffs;
     this.digest = seed.digest.slice(0, MAX_DIGEST_ITEMS);
     this.routines = seed.routines;
     this.notionInbox = seed.notionInbox;
+    this.compactedMemberTail = new Map();
+    this.compactedBudgetEvents = [];
+    this._rebuildApprovalIdempotencyIndex();
+    this.eventBus = this._createEventBus(seed.events);
     this.persist();
   }
 
@@ -80,6 +341,8 @@ export class TeamSpaceStore {
       tmp,
       JSON.stringify(
         {
+          lastSeq: this.eventBus.lastSeq,
+          compactedThroughSeq: this.eventBus.compactedThroughSeq,
           events: this.eventBus.getAll(),
           approvals: this.approvals,
           tasks: this.tasks,
@@ -87,6 +350,8 @@ export class TeamSpaceStore {
           digest: this.digest,
           routines: this.routines,
           notionInbox: this.notionInbox,
+          compactedMemberTail: Object.fromEntries(this.compactedMemberTail.entries()),
+          compactedBudgetEvents: this.compactedBudgetEvents,
         },
         null,
         2,
@@ -109,9 +374,24 @@ export class TeamSpaceStore {
   }
 
   /**
-   * Canonical v1.0 event ingestion endpoint with FSM transition guard and 100% Token Budget Circuit Breaker.
+   * Canonical v1.0 event ingestion endpoint with idempotency fast-path,
+   * FSM transition guard, and 100% Token Budget Circuit Breaker.
    */
   publishEvent(rawEvent) {
+    const validation = validateTeamEvent(rawEvent);
+    if (!validation.ok) {
+      const err = new Error(`Invalid TeamEvent schema: ${validation.errors.join('; ')}`);
+      err.statusCode = 400;
+      err.details = validation.errors;
+      throw err;
+    }
+
+    // Check idempotency BEFORE budget/FSM guards so retrying an accepted event always returns original result
+    const duplicate = this.eventBus.findDuplicate(validation.event);
+    if (duplicate) {
+      return this.eventBus.publish(validation.event);
+    }
+
     if (
       rawEvent &&
       (rawEvent.type === 'task.dispatched' ||
@@ -142,7 +422,7 @@ export class TeamSpaceStore {
         });
       }
     }
-    const result = this.eventBus.publish(rawEvent);
+    const result = this.eventBus.publish(validation.event);
     if (!result.deduplicated) {
       this.persist();
       this.notify();
@@ -151,7 +431,7 @@ export class TeamSpaceStore {
   }
 
   getBudgetState() {
-    return evaluateBudgetState(this.eventBus.getAll(), {
+    return evaluateBudgetState([...this.compactedBudgetEvents, ...this.eventBus.getAll()], {
       baseTokenLimit: this.baseTokenLimit,
     });
   }
@@ -402,8 +682,9 @@ export class TeamSpaceStore {
     const profile = TEAM_ROSTER.find((m) => m.id === memberId);
     if (!profile) return null;
     const now = atTime ?? this.nowFn();
+    const tail = this.compactedMemberTail.get(memberId) ?? [];
     const memberEvents = this.eventBus.getAll().filter((e) => e.member_id === memberId);
-    return projectMemberState(profile, memberEvents, now);
+    return projectMemberState(profile, [...tail, ...memberEvents], now);
   }
 
   /**
@@ -419,29 +700,59 @@ export class TeamSpaceStore {
     return this.eventBus.query(filters);
   }
 
+  replayEventsSince(sinceSeq, filters = {}) {
+    const result = this.eventBus.replaySince(sinceSeq, filters);
+    if (result.resyncRequired) {
+      return {
+        ...result,
+        resync: true,
+        reason: 'EVENT_LOG_COMPACTED',
+        meta: this.eventBus.getMeta(),
+        snapshot: this.getSnapshot(),
+      };
+    }
+    return {
+      ...result,
+      resync: false,
+      meta: this.eventBus.getMeta(),
+    };
+  }
+
   queryTasks(filters = {}) {
     const projectId =
       filters.projectId && filters.projectId !== 'ALL' ? String(filters.projectId) : null;
     const ownerId =
       filters.ownerId && filters.ownerId !== 'ALL' ? String(filters.ownerId) : null;
-    const status =
-      filters.status && filters.status !== 'ALL' ? String(filters.status).toUpperCase() : null;
+    const rawStatus =
+      filters.status && filters.status !== 'ALL' ? String(filters.status).trim() : null;
+    const statusUpper = rawStatus ? rawStatus.toUpperCase() : null;
+    const rawState =
+      filters.state && filters.state !== 'ALL' ? String(filters.state).trim() : null;
+    const stateFilter = rawState ? normalizeTaskState(rawState) : null;
     const search = filters.search ? String(filters.search).trim().toLowerCase() : '';
     const rawLimit = Number(filters.limit ?? 50);
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.floor(rawLimit))) : 50;
 
-    let items = [...this.tasks];
+    let items = this.tasks.map((t) => enrichTask(t));
     if (projectId) {
       items = items.filter((t) => (t.projectId ?? DEFAULT_PROJECT_ID) === projectId);
     }
     if (ownerId) {
       items = items.filter((t) => t.ownerId === ownerId);
     }
-    if (status) {
-      if (status === 'OPEN') {
-        items = items.filter((t) => t.status !== 'DELIVERED');
+    if (stateFilter) {
+      items = items.filter((t) => t.state === stateFilter);
+    }
+    if (statusUpper) {
+      if (statusUpper === 'OPEN') {
+        items = items.filter((t) => t.state !== 'done' && t.state !== 'failed');
       } else {
-        items = items.filter((t) => String(t.status ?? '').toUpperCase() === status);
+        const mappedState = normalizeTaskState(statusUpper);
+        items = items.filter(
+          (t) =>
+            String(t.status ?? '').toUpperCase() === statusUpper ||
+            (mappedState !== null && t.state === mappedState),
+        );
       }
     }
     if (search) {
@@ -455,9 +766,19 @@ export class TeamSpaceStore {
     items.sort((a, b) => Number(b.updatedAt ?? 0) - Number(a.updatedAt ?? 0));
 
     const summaryByStatus = {};
+    const summaryByState = {
+      queued: 0,
+      running: 0,
+      needs_owner: 0,
+      done: 0,
+      failed: 0,
+    };
     for (const task of items) {
       const key = String(task.status ?? 'UNKNOWN');
       summaryByStatus[key] = (summaryByStatus[key] ?? 0) + 1;
+      if (task.state in summaryByState) {
+        summaryByState[task.state] += 1;
+      }
     }
 
     const sliced = items.slice(0, limit);
@@ -465,11 +786,13 @@ export class TeamSpaceStore {
       total: items.length,
       count: sliced.length,
       summaryByStatus,
+      summaryByState,
       tasks: sliced,
     };
   }
 
   queryApprovals(filters = {}) {
+    this.expirePendingApprovals(this.nowFn());
     let items = [...this.approvals];
     if (filters.status && filters.status !== 'ALL') {
       if (filters.status === 'HISTORY') {
@@ -479,7 +802,7 @@ export class TeamSpaceStore {
       }
     }
     if (filters.category && filters.category !== 'ALL') {
-      items = items.filter((a) => a.category === filters.category);
+      items = items.filter((a) => matchesApprovalCategory(a, filters.category));
     }
     if (filters.requesterId) {
       items = items.filter((a) => a.requesterId === filters.requesterId);
@@ -490,28 +813,106 @@ export class TeamSpaceStore {
     return items.sort((a, b) => b.createdAt - a.createdAt);
   }
 
-  createApproval(input) {
-    const validCategories = new Set(['MONEY', 'PUBLISH', 'DELETE', 'AUTH', 'FREE_PII']);
-    const category = String(input.category ?? '').toUpperCase();
-    if (!validCategories.has(category)) {
-      const err = new Error(`Invalid hard-gate approval category: ${category}`);
+  expirePendingApprovals(atTime) {
+    const now = atTime ?? this.nowFn();
+    const expired = [];
+
+    for (const item of this.approvals) {
+      if (item.status !== 'PENDING') continue;
+      const createdAt = typeof item.createdAt === 'number' ? item.createdAt : now;
+      const expiresAt =
+        typeof item.expiresAt === 'number' ? item.expiresAt : createdAt + this.approvalExpiryMs;
+      if (now < expiresAt) continue;
+
+      item.status = 'REJECTED';
+      item.expired = true;
+      item.expiredAt = now;
+      item.resolvedAt = now;
+      item.resolvedBy = 'system';
+      item.resolutionReason = 'EXPIRED_24H';
+      item.resolutionNote = '审批超过 24 小时未响应，已自动过期并拒绝（绝不自动批准）';
+
+      const task = this.tasks.find((t) => t.id === item.taskId);
+      if (task) {
+        task.status = 'FAILED';
+        task.state = 'failed';
+        task.updatedAt = now;
+      }
+
+      this.eventBus.publish(
+        createTeamEvent({
+          event_id: `evt-apr-exp-${item.id}`,
+          idempotency_key: `approval-expired:${item.id}`,
+          ts: now,
+          type: 'approval.expired',
+          channel: 'approval_gate',
+          actor_id: 'system',
+          member_id: item.requesterId,
+          project_id: item.projectId ?? DEFAULT_PROJECT_ID,
+          task_id: item.taskId,
+          source_ref: `approval_gate:${item.id}`,
+          summary: `审批超时 24h 自动过期拒绝（绝不自动批准）：${item.title}`,
+          payload: {
+            approval_id: item.id,
+            category: item.category,
+            owner_only_category: item.ownerOnlyCategory ?? null,
+            decision: 'REJECTED',
+            reason: 'EXPIRED_24H',
+            auto_approved: false,
+            expired_at: now,
+            created_at: createdAt,
+            status: 'IDLE',
+          },
+        }),
+        { silent: true },
+      );
+
+      expired.push(item);
+    }
+
+    if (expired.length > 0) {
+      this.persist();
+    }
+    return expired;
+  }
+
+  createApprovalWithMeta(input) {
+    const rawIdem = input.idempotency_key ?? input.idempotencyKey;
+    const idempotencyKey = typeof rawIdem === 'string' ? rawIdem.trim() : '';
+    if (idempotencyKey) {
+      const existingId = this.approvalIdempotencyIndex.get(idempotencyKey);
+      if (existingId) {
+        const existing = this.approvals.find((a) => a.id === existingId);
+        if (existing) {
+          return { approval: existing, deduplicated: true };
+        }
+      }
+    }
+
+    const catInfo = normalizeApprovalCategory(input.category);
+    if (!catInfo.ok) {
+      const err = new Error(catInfo.error);
       err.statusCode = 400;
       throw err;
     }
+
     const requesterId = String(input.requesterId ?? '');
     if (!VALID_MEMBER_IDS.has(requesterId)) {
       const err = new Error(`Invalid requesterId: ${requesterId}`);
       err.statusCode = 400;
       throw err;
     }
+
     const now = this.nowFn();
     const id = input.id || `apr-${now}-${Math.random().toString(36).slice(2, 6)}`;
     const projectId = input.projectId ?? DEFAULT_PROJECT_ID;
     const item = {
       id,
       title: String(input.title ?? '').trim() || '未命名硬闸门审批',
-      category,
-      riskLevel: category === 'MONEY' || category === 'DELETE' ? 'CRITICAL' : 'HIGH',
+      category: catInfo.category,
+      ownerOnlyCategory: catInfo.ownerOnlyCategory,
+      ownerOnly: true,
+      riskLevel: catInfo.riskLevel,
       requesterId,
       projectId,
       taskId: input.taskId ? String(input.taskId) : `T-${now}`,
@@ -521,13 +922,18 @@ export class TeamSpaceStore {
       evidenceRef: String(input.evidenceRef ?? '待核验'),
       status: 'PENDING',
       createdAt: now,
+      expiresAt: now + this.approvalExpiryMs,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
     };
     this.approvals.unshift(item);
+    if (idempotencyKey) {
+      this.approvalIdempotencyIndex.set(idempotencyKey, id);
+    }
 
     this.eventBus.publish(
       createTeamEvent({
         event_id: `evt-apr-req-${id}`,
-        idempotency_key: `approval-request:${id}`,
+        idempotency_key: idempotencyKey ? `approval-request:${idempotencyKey}` : `approval-request:${id}`,
         ts: now,
         type: 'approval.requested',
         channel: 'approval_gate',
@@ -536,10 +942,13 @@ export class TeamSpaceStore {
         project_id: projectId,
         task_id: item.taskId,
         source_ref: `approval_gate:${id}`,
-        summary: `触发 ${category} 硬闸门审批：${item.title}`,
+        summary: `触发 ${catInfo.category} 硬闸门审批：${item.title}`,
         payload: {
           approval_id: id,
-          category,
+          category: catInfo.category,
+          owner_only_category: catInfo.ownerOnlyCategory,
+          owner_only: true,
+          expires_at: item.expiresAt,
           status: 'WAITING_APPROVAL',
         },
       }),
@@ -547,10 +956,15 @@ export class TeamSpaceStore {
 
     this.persist();
     this.notify();
-    return item;
+    return { approval: item, deduplicated: false };
+  }
+
+  createApproval(input) {
+    return this.createApprovalWithMeta(input).approval;
   }
 
   resolveApproval(approvalId, decision, note = '') {
+    this.expirePendingApprovals(this.nowFn());
     const validDecisions = new Set(['APPROVED', 'REJECTED', 'CHANGES_REQUESTED']);
     if (!validDecisions.has(decision)) {
       const err = new Error(`Invalid approval decision: ${decision}`);
@@ -581,7 +995,13 @@ export class TeamSpaceStore {
 
     const task = this.tasks.find((t) => t.id === item.taskId);
     if (task) {
-      task.status = decision === 'APPROVED' ? 'IN_PROGRESS' : 'WAITING_APPROVAL';
+      task.status =
+        decision === 'APPROVED'
+          ? 'IN_PROGRESS'
+          : decision === 'REJECTED'
+            ? 'FAILED'
+            : 'WAITING_APPROVAL';
+      task.state = normalizeTaskState(task.status);
       task.updatedAt = now;
     }
 
@@ -752,10 +1172,16 @@ export class TeamSpaceStore {
         : typeof atTime === 'object' && atTime !== null && typeof atTime.atTime === 'number'
           ? atTime.atTime
           : this.nowFn();
+    this.expirePendingApprovals(now);
     this.evaluateStaleEscalations(now);
 
     const allEvents = this.eventBus.getAll();
     const eventsByMember = new Map();
+    for (const [memberId, tailEvents] of this.compactedMemberTail.entries()) {
+      if (tailEvents.length > 0) {
+        eventsByMember.set(memberId, [...tailEvents]);
+      }
+    }
     for (const evt of allEvents) {
       if (!evt.member_id) continue;
       let list = eventsByMember.get(evt.member_id);
@@ -789,6 +1215,7 @@ export class TeamSpaceStore {
       activeMembers: members.filter((m) => m.status === 'WORKING').length,
       staleMembers: members.filter((m) => m.isStale).length,
       staleAlertMembers: staleBreakdown.STALE_L2 + staleBreakdown.OFFLINE,
+      stuckMembers: members.filter((m) => m.stuck).length,
       budgetPct: budget.usagePct,
       budgetState: budget.breakerState,
       latestDelivery,
@@ -800,17 +1227,20 @@ export class TeamSpaceStore {
     const snapshot = {
       serverTime: now,
       staleThresholdSec: STALE_THRESHOLDS_MS.L1_SOFT / 1000,
+      stuckThresholdSec: STUCK_THRESHOLD_MS / 1000,
       staleThresholdsSec: {
         L1_SOFT: STALE_THRESHOLDS_MS.L1_SOFT / 1000,
         L2_HARD: STALE_THRESHOLDS_MS.L2_HARD / 1000,
         OFFLINE: STALE_THRESHOLDS_MS.OFFLINE / 1000,
       },
       staleBreakdown,
+      ownerOnlyCategories: [...OWNER_ONLY_CATEGORIES],
+      taskStates: [...TASK_STATES],
       budget,
       eventBusMeta: this.eventBus.getMeta(),
       members,
       approvals: [...this.approvals],
-      tasks: [...this.tasks],
+      tasks: this.tasks.map((t) => enrichTask(t)),
       handoffs: [...this.handoffs],
       digest: this.digest.slice(0, MAX_DIGEST_ITEMS),
       routines: [...this.routines],
