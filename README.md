@@ -30,6 +30,21 @@ npm start
 | P1-3 · 项目筛选 + 今日复盘 | `shared/retrospective.js`, `public/components/retroModal.js` | 多项目隔离筛选 (`AI 团队空间` / `Sisyphus AI` / `Rain 个人品牌`)、真实事件聚合复盘与 Notion Markdown 导出 |
 | P2 · 演练回放 | `shared/replayEngine.js`, `public/components/replayBar.js` | 3 套隔离演练剧本 + 逐帧时间轴/倍速/单步回放，严格隔离不污染实时状态 |
 | 远程 MCP 服务器（Streamable HTTP + OAuth 2.1） | `server/mcpOAuth.js`, `server/mcpAuth.js`, `server/mcpTools.js`, `server/mcpTransport.js`, `public/components/mcpConnectorModal.js` | `/mcp` Streamable HTTP（`2025-06-18`）+ 5 工具 + 标准 OAuth 2.1（DCR + Auth Code + PKCE S256 + RFC 9728/8414/8707/9207/7009）+ 静态 Bearer 兼容 + 连接器向导与双模式自检 |
+| Workbench Phase 1 · 事件骨干 | `server/eventLog.js`, `server/eventBus.js`, `shared/taskStates.js`, `shared/approvals.js`, `shared/stateMachine.js`, `server/app.js` | 追加式 JSONL (`$AI_TEAM_SPACE_DATA/events.jsonl`)、`fsync`、单调 `seq`、500 事件快照、2000 事件压缩与 resync、`GET /api/events?since=<seq>`、SSE `Last-Event-ID`/18s 心跳/并发上限 8、gzip JSON、Basic Auth、幂等审批/24h 过期拒绝、90s `stuck` 标记 |
+
+## Workbench Phase 1：事件日志、回放与可靠性骨干
+
+- **追加式 JSONL 事件日志**：持久化到 `$AI_TEAM_SPACE_DATA/events.jsonl`（若 `AI_TEAM_SPACE_DATA` 指向 `*.json` 文件，则自动落在其同目录）。每条事件包含 `{ seq, ts, actor, kind, task_id?, payload }` 并保留完整 `TeamEvent v1.0` 字段，在内存锁下分配严格单调递增的 `seq` 并在每次追加时执行 `fsync`。
+- **快照与压缩（Snapshot & Compaction）**：每 **500** 个事件写入一次 `snapshot.json`（原子重命名 + `fsync`）；压缩保留最近 **2000** 个事件（并把被压缩事件的成员尾状态与预算基线折叠进快照）。若客户端传入早于 `compactedThroughSeq` 的 `since` 或 `Last-Event-ID`，服务端强制触发全量重同步（HTTP JSON 返回 `resyncRequired: true` 与 `X-Resync-Required: true` 及完整 `snapshot`；SSE 发送 `event: resync` 帧）。
+- **回放与 SSE 实时流**：
+  - `GET /api/events?since=<seq>`：按 `seq` 升序回放（不带 `since` 时保持最新优先兼容行为）。
+  - `GET /api/stream` 与 `GET /api/events`（`Accept: text/event-stream`）：支持 `Last-Event-ID` 断点续传后无缝切换实时推送，每 **18s** 发送 `: heartbeat <ts>` 注释心跳，并发 SSE 连接上限 **8**（超出返回 `429 SSE_LIMIT_EXCEEDED`）。
+  - **gzip JSON**：当请求携带 `Accept-Encoding: gzip` 时，所有 JSON 响应自动压缩并返回 `Content-Encoding: gzip` 与 `Vary: Accept-Encoding`。
+- **Dashboard Basic Auth**：配置 `DASHBOARD_BASIC_AUTH=user:pass`（或 `DASHBOARD_AUTH_USER` + `DASHBOARD_AUTH_PASS`）后，看板静态资源及 `/api/*`（包括 `/api/events`、`/api/stream`）均强制校验 HTTP Basic Auth（未认证返回 `401` + `WWW-Authenticate: Basic`）。`/mcp`、`/.well-known/*`、`/oauth/*` 与 `/api/health` 保持各自原有协议路径。
+- **幂等性**：`post_event`、`request_approval` 与 `POST /api/approvals` 均支持可选 `idempotency_key`（及 `idempotencyKey` 别名）；重复提交直接返回首次结果且 `deduplicated: true`，不产生重复事件或审批单。
+- **简化任务状态**：新增 `queued` / `running` / `needs_owner` / `done` / `failed` 规范状态及向后兼容映射，保留原有 `status` 字段，`get_state` 与 `list_tasks` 返回结构仅做增量扩展（`state`、`summaryByState`）。
+- **审批 24h 过期与 Owner-Only 分类**：内置代码常量 `OWNER_ONLY_CATEGORIES` = `['spend', 'publish', 'send', 'install', 'permission']`（兼容旧版 `MONEY` / `PUBLISH` / `DELETE` / `AUTH` / `FREE_PII`）。超过 **24 小时**未响应的待审批项自动过期为 `REJECTED`（绝不自动批准），并记录 `approval.expired` 事件。
+- **卡死检测（Stuck Flag）**：处于运行态（`WORKING`）且距最近真实活动超过 **90s** 的成员，在派生状态中自动标记 `stuck: true`（`stuckSince` 与 `widget.stuckMembers` 同步体现）。
 
 ## 远程 MCP 服务器（Streamable HTTP + OAuth 2.1）
 
