@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { executeMcpTool, MCP_TOOLS } from './mcpTools.js';
 
 export const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze([
+  '2025-11-25',
   '2025-06-18',
   '2025-03-26',
   '2024-11-05',
